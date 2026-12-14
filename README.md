@@ -41,11 +41,12 @@ de `0.00001`), inteiros acima de 2^63 também; `Math.round(-0.2)` não devolve `
 ### O que a página aceita hoje
 
 - **HTML:** elementos comuns, atributos, entidades, `<style>`, `<link rel=stylesheet>`, `<script src>`/inline,
-  `onclick="funcao()"`. Sem tabelas, imagens, inputs ainda (aparece um aviso).
+  `onclick="funcao()"`. `<img>` (PNG, ver abaixo). Sem tabelas e inputs ainda (aparece um aviso).
 - **CSS:** seletores de tag, `.classe`, `#id`, compostos, descendente e `>`; cascata por especificidade e `!important`;
   herança; `display` (block/inline/inline-block/none), cores, `font-size`, `font-weight`, `text-align`, `line-height`,
   `width/height` (px, em, %), `margin/padding` (incl. `auto`), `border` uniforme, `box-sizing`.
-  O que não é suportado gera aviso (por exemplo `:hover`, `border-radius`, flex/grid).
+  `overflow: hidden` e `border-radius` só funcionam no modo dinâmico (a página liga o modo sozinha ao ver essas propriedades).
+  O que não é suportado gera aviso (por exemplo `:hover`, flex/grid).
 - **JS com valores dinâmicos:** números decimais (double IEEE-754), strings (UTF-16), booleanos, `null`,
   `undefined`; variáveis, todos os operadores (aritméticos, comparação, `==`/`===`, lógicos, `??`, bit a bit,
   `typeof`), template literals, `if/while/for`, funções (recursão, qualquer quantidade de parâmetros), `console.log(a, b, ...)`,
@@ -105,6 +106,12 @@ de `0.00001`), inteiros acima de 2^63 também; `Math.round(-0.2)` não devolve `
   `Object.keys(globalThis)` listando os embutidos, `enumerable: false` em `defineProperty`, `Intl.RelativeTimeFormat`/`Segmenter` e locales fora dos listados.
   As últimas casas de `Math.log2/acos/atanh...` podem diferir do V8 (usam fórmulas, não a fdlibm).
   **Controle de fluxo**: `switch` (com fallthrough, `default` em qualquer posição), `do...while` e rótulos (`break rotulo`, `continue rotulo`, blocos rotulados), inclusive atravessando `try/finally`.
+  **Módulos** (`src/compiler/modules.ts`): `import`/`export` (nomeados, `default`, `as`, `export { x } from`, `export *`, `export * as ns`, `import * as ns`),
+  com ligação viva (`export let n` mudando vale para quem importou), ordem de execução por dependência (cada módulo roda uma vez; ciclos funcionam) e
+  caminhos relativos (`./x.js`, `./x`, `./pasta`). A ligação acontece **na compilação**: os módulos viram um programa só e os nomes de topo continuam globais;
+  só quando dois módulos declaram o mesmo nome o binding ganha um sufixo (`x$3`), preservando `fn.name`/`Classe.name`. `npm run jsc -- app.js` segue os imports,
+  e numa página vale `<script type="module" src="app.js">` (ou inline). `import dados from "./dados.json"` (com ou sem `with { type: "json" }`) embute o JSON no `.exe`.
+  Ainda **sem** `import()` dinâmico, `import.meta` e pacotes (`import x from "pacote"`).
 - **DOM mínimo:**
   - `document.getElementById("id").textContent = <qualquer expressão>`
   - `document.getElementById("id").onclick = funcao` / `.addEventListener("click", funcao)`
@@ -116,10 +123,15 @@ de `0.00001`), inteiros acima de 2^63 também; `Math.round(-0.2)` não devolve `
   - Seletores: `querySelector(All)`, `matches`, `closest`, `getElementById/ByTagName/ByClassName` com tag, `#id`, `.classe`, `[attr op valor]`, `:first-child/:last-child/:nth-child/:not/:hover`, combinadores ` `, `>`, `+`, `~`.
   - Eventos: `addEventListener` (com `once`), `removeEventListener`, `onclick = ...`, atributos `onclick="..."`, `dispatchEvent`, bolha, `stopPropagation`/`preventDefault`; do mouse: `click`, `mousedown`, `mouseup`, `mousemove`, `mouseover/out`; `DOMContentLoaded`/`load`.
   - A janela se redimensiona e repinta sozinha quando o DOM muda; `setTimeout` e promessas podem mexer no DOM.
+  - `overflow: hidden|clip` (e `overflow-x`/`overflow-y`) recorta o desenho e o mouse na borda interna da caixa, inclusive recortes aninhados. Só o CSS já basta para ligar o modo dinâmico. `auto`/`scroll` ainda não rolam e ficam visíveis. A lista de desenho do runtime ganhou os itens de recorte (`SaveDC` + `IntersectClipRect` / `RestoreDC`), base para imagens e `canvas`.
+  - `<img>` com PNG: o compilador lê o arquivo (ou um `data:image/png;base64,...`), decodifica (todos os tipos de cor, 1 a 16 bits, `tRNS`, os cinco filtros; sem PNG entrelaçado) e embute os pixels no `.exe`. Qualquer literal `"...png"` do JS que exista no disco também entra, então `img.src = "bola.png"` e `createElement("img")` funcionam. O tamanho segue o CSS `width/height`, depois os atributos, depois o tamanho natural (um lado só mantém a proporção); `naturalWidth`/`naturalHeight` existem. No runtime cada imagem vira um bitmap de 32 bits e é desenhada com `AlphaBlend`, que cuida de escala, transparência e do recorte de `overflow: hidden`. A imagem inline fica centrada na linha, como o `inline-block` (não segue a linha de base do texto), e não é recortada pelo `border-radius`. Só PNG por enquanto, e cada pixel vai como texto no código, então prefira imagens pequenas (um PNG de 256x256 pesa cerca de 800 KB no `.exe`).
+  - `<canvas>` com **WebGL 1** na GPU: `canvas.getContext("webgl")` devolve um contexto cujas chamadas viram chamadas ao OpenGL do Windows (`opengl32.dll`, resolvidas por `GetProcAddress`/`wglGetProcAddress` e chamadas por ponteiro com o novo `impp` do JS de sistema). Cada canvas tem um FBO; antes de pintar a janela os pixels vão para um bitmap de 32 bits que a página desenha como uma imagem (por isso o HTML/CSS pode ficar por cima do jogo e o `overflow: hidden` vale). Já funcionam: shaders (o GLSL ES é traduzido para GLSL 1.20, `precision` e `lowp/mediump/highp` somem), programas, buffers (`Float32Array`, `Uint16Array`...), atributos (inclusive intercalados), uniforms (`uniform1f..4f`, `1i..4i`, vetores e `uniformMatrix2/3/4fv`), texturas (de arrays ou de um `<img>` com PNG embutido, com `UNPACK_FLIP_Y_WEBGL`), framebuffers e renderbuffers, estado (`enable`, `blendFunc`, `depthFunc`, `scissor`, `cullFace`, stencil...), `clear`, `drawArrays`/`drawElements`, `getError`, `getParameter`. Limites atuais: sem `lineWidth`, `depthRange`, `polygonOffset` e `blendColor` (o runtime ainda não passa floats por argumento), sem `readPixels`, sem extensões (`getExtension` devolve `null`), sem WebGL 2, `UNPACK_PREMULTIPLY_ALPHA_WEBGL` ignorado, vários contextos dividem o mesmo contexto OpenGL (programas, buffers e texturas são compartilhados) e o canvas só aceita `<img>` como fonte de textura. Os testes de GPU rodam numa placa real; use `SKIP_GPU_TESTS=1` para pulá-los numa máquina sem GPU.
+  - `border-radius` (e os quatro `border-*-radius`): raio por canto, `%`, elíptico com `/`, e os raios são reduzidos para caber na caixa como no CSS. Vale para fundo e borda (a borda vira um anel que segue a curva) e para caixas inline-block. As bordas da curva não têm suavização (cada linha vira faixas de `FillRect`, sem antialias). O recorte de `overflow: hidden` continua retangular, então um filho não é cortado pela curva do pai.
   - Teclado e mouse: `keydown`/`keyup` (`key`, `code`, `repeat`, `shiftKey/ctrlKey/altKey/metaKey`) em `window`/`document` e nos elementos; mouse com `button/buttons`, `clientX/Y`, `offsetX/Y`, `wheel` (`deltaY`), `contextmenu`, `focus`/`blur` da janela.
   - `requestAnimationFrame`/`cancelAnimationFrame` a ~60 Hz com cadência estável (o relógio é `performance.now()`), `window` com `addEventListener`.
-  - Exemplos: `npm run jsc -- examples/tarefas` (lista de tarefas com `createElement`, `classList` e `:hover`) e `npm run jsc -- examples/snake` (jogo da cobrinha: teclas, `requestAnimationFrame`, `Uint8Array`; 384 células, 60 fps).
-  - Ainda **sem** `<input>`/foco de campos, `flexbox`, rolagem, `fetch`, `localStorage`, nem bibliotecas prontas (React/JSX/módulos).
+  - **Áudio**: `new Audio("tiro.wav")` com `play()`, `pause()`, `currentTime`, `duration`, `volume`, `muted`, `loop`, `paused`, `ended`, `cloneNode()` e os eventos `play`/`pause`/`ended` (`addEventListener` ou `onended`). O compilador lê o WAV (PCM de 8, 16, 24 e 32 bits, float de 32 e 64 bits, mono ou estéreo; mais de 2 canais usam só os dois primeiros), reamostra para 44100 Hz e embute as amostras no `.exe` (cada literal `"...wav"` do JS que exista no disco, ou `data:audio/wav;base64`). No runtime um mixer de até 32 vozes soma tudo e alimenta o `waveOut` do Windows (`winmm.dll`): seis buffers de 512 quadros (~70 ms de fila), preenchidos por um `setInterval` de 10 ms que só existe enquanto algo toca; várias instâncias tocam ao mesmo tempo. Limites: só WAV (sem MP3/OGG), sem `playbackRate`, sem Web Audio (`AudioContext`), sem `<audio>` no HTML, e cada amostra vai como texto no código (1 s de áudio mono pesa cerca de 90 KB no `.exe`, o dobro no estéreo), então prefira efeitos curtos e músicas em loop curtas. Sem dispositivo de áudio, `play()` não faz nada e não dá erro.
+  - Exemplos: `npm run jsc -- examples/tarefas` (lista de tarefas com `createElement`, `classList` e `:hover`) e `npm run jsc -- examples/snake` (jogo da cobrinha: teclas, `requestAnimationFrame`, `Uint8Array`; 384 células, 60 fps) e `npm run jsc -- examples/nave` (jogo WebGL: atlas de sprites PNG, dois programas de shader, HUD em HTML por cima; `A` piloto automático, `B` teste de carga, `M` liga/desliga o som; efeitos e música em loop gerados por `gerar-sons.ts`; 60 fps com ~1000 sprites e áudio na RX 7600).
+  - Ainda **sem** `<input>`/foco de campos, `flexbox`, rolagem, `fetch`, `localStorage`, nem bibliotecas prontas (React/JSX).
 - **Arrays tipados** (`Int8Array`, `Uint8Array`, `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`, `Float32Array`, `Float64Array`): construtor com tamanho/array/array tipado/objeto com `length`, `from`/`of`, `BYTES_PER_ELEMENT`, `byteLength`, conversão do tipo em toda escrita (wrap, clamp, arredondamento para float32), `set`, `subarray` (**copia**, não é visão), `slice`/`map`/`filter` que preservam o tipo, `sort` numérico, `fill` e `console.log` no formato do Node. Sem `ArrayBuffer`/`DataView` e sem `instanceof`.
 - **Desempenho:** operações com dois números (`+ - * / % & | ^ << >> >>>`, comparações, `++`/`--`, `if`/laços com `<`) e `a[i]` em arrays são expandidas inline (SSE2) sem chamar o runtime; o estilo calculado do DOM é compartilhado entre elementos iguais. Limitações conhecidas: `s += "x"` em laços longos é quadrático (sem ropes) e a conversão de número para texto nem sempre é a representação mais curta.
 
@@ -147,6 +159,13 @@ de `0.00001`), inteiros acima de 2^63 também; `Math.round(-0.2)` não devolve `
 - [x] `globalThis`, `structuredClone`, `Proxy`/`Reflect`, `Intl` simplificado
 - [x] DOM de verdade (`querySelector`, `createElement`, `innerHTML`) com re-layout em tempo de execução
 - [x] Teclado, mouse completo, `requestAnimationFrame` e arrays tipados (base para jogos e apps)
-- [ ] `<input>`/foco de campos, rolagem, flexbox, `border-radius`, imagens, tabelas
+- [x] `overflow: hidden` (recorte) e `border-radius`
+- [x] `<img>` com PNG (`AlphaBlend`)
+- [x] `<canvas>` com WebGL 1 (OpenGL do Windows, GPU)
+- [ ] WebGL: `readPixels`, floats por argumento (`lineWidth`, `blendColor`...), extensões comuns (`OES_vertex_array_object`, `ANGLE_instanced_arrays`), medir desempenho de um loop de jogo
+- [x] Áudio (`new Audio` com WAV, mixer sobre o `waveOut`)
+- [ ] Canvas 2D (`getContext("2d")`), Web Audio, MP3/OGG
+- [ ] `<input>`/foco de campos, rolagem, flexbox, tabelas
 - [ ] Otimização do código gerado (alocação de registradores) e backend WebAssembly
-- [ ] Mais JS: `eval` via interpretador embutido, módulos, TypeScript (tipos como dicas)
+- [x] Módulos `import`/`export` (ligados na compilação; arquivos `.js` e `<script type="module">`)
+- [ ] Mais JS: `eval` via interpretador embutido, `import()` dinâmico, TypeScript (tipos como dicas)

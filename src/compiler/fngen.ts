@@ -154,6 +154,30 @@ const GLOBAL_FUNCTIONS = new Map<string, [string, number]>([
   ["__pgsize", ["pgsize", 2]],
   ["__pgtitle", ["pgtitle", 1]],
   ["__pgfont", ["pgfont", 2]],
+  ["__pgimg", ["pgimg", 3]],
+  // WebGL sobre o OpenGL do Windows (ver rt-gl.ts e prelude-gl.ts)
+  ["__glopen", ["glopen", 0]],
+  ["__glfn", ["glfn", 1]],
+  ["__glcall", ["glcall", 2]],
+  ["__glscratch", ["glscratch", 0]],
+  ["__glget", ["glget", 1]],
+  ["__glput", ["glput", 2]],
+  ["__glputf", ["glputf", 2]],
+  ["__glgetf", ["glgetf", 1]],
+  ["__glcs", ["glcs", 2]],
+  ["__glbuf", ["glbuf", 2]],
+  ["__glimgptr", ["glimgptr", 3]],
+  ["__glnew", ["glnew", 2]],
+  ["__glresize", ["glresize", 3]],
+  ["__glbind", ["glbind", 1]],
+  ["__glfbo", ["glfbo", 1]],
+  ["__gldc", ["gldc", 1]],
+  // audio: mixer sobre o waveOut (ver rt-audio.ts e prelude-audio.ts)
+  ["__auplay", ["auplay", 4]],
+  ["__austop", ["austop", 1]],
+  ["__aupos", ["aupos", 1]],
+  ["__auset", ["auset", 3]],
+  ["__aupump", ["aupump", 0]],
   ["__pginval", ["pginval", 0]],
   ["__pgkey", ["pgkey", 2]],
   ["__regpg", ["regpg", 2]],
@@ -1231,7 +1255,7 @@ export class FnGen {
     const addr = this.sym.bss() + this.c.globalOffset(`__fv_${fn.name}`)!;
     const done = a.label();
     a.loadRip(Reg.rax, addr).test(Reg.rax, Reg.rax).jcc(Cond.ne, done);
-    this.closureValue(fn, fn.name);
+    this.closureValue(fn, fn.display ?? fn.name);
     a.storeRip(addr, Reg.rax);
     a.bind(done);
   }
@@ -1915,7 +1939,7 @@ export class FnGen {
     if (!fn && callee.name === "Array") return this.call({ type: "Identifier", name: "__newarr" }, args);
     if (fn && !fn.sys) {
       if (fn.arrayEntry || args.some((x) => x.type === "Spread")) {
-        return this.invoke(() => this.topFunctionValue(fn), null, args, fn.name);
+        return this.invoke(() => this.topFunctionValue(fn), null, args, fn.display ?? fn.name);
       }
       return this.callWithArgs(args, fn.params.length, true, () => {
         a.movImm(Reg.r11, TAG_UNDEFINED); // this
@@ -1975,7 +1999,7 @@ export class FnGen {
       else a.storeMemN(Reg.rcx, 0, Reg.rax, bits);
       return;
     }
-    if (name === "imp" || name === "impx" || name === "impd") return this.importCall(name, args);
+    if (name === "imp" || name === "impx" || name === "impd" || name === "impp") return this.importCall(name, args);
     if (name === "throwto") {
       // throwto(registro): restaura rsp/rbp do try e salta para o catch (ver __rt_throw)
       this.argc(name, args, 1);
@@ -2120,14 +2144,22 @@ export class FnGen {
   }
 
   /** imp("Funcao", ...): chama uma função de DLL com até 8 argumentos inteiros. */
-  private importCall(kind: "imp" | "impx" | "impd", args: Expr[]): void {
+  private importCall(kind: "imp" | "impx" | "impd" | "impp", args: Expr[]): void {
     const a = this.asm;
     const [nameArg, ...rest] = args;
-    if (!nameArg || nameArg.type !== "StringLiteral") {
-      throw new CompileError(`${kind}: o primeiro argumento deve ser o nome da função (texto literal)`);
+    // impp(ponteiro, ...): o primeiro argumento e o ENDERECO da funcao (ex.: o que wglGetProcAddress devolve)
+    const byPointer = kind === "impp";
+    if (!nameArg || (!byPointer && nameArg.type !== "StringLiteral")) {
+      throw new CompileError(`${kind}: o primeiro argumento deve ser o nome da fun��o (texto literal)`);
+    }
+    let pointerSlot = -1;
+    if (byPointer) {
+      this.expr(nameArg);
+      pointerSlot = this.slots++;
+      a.storeRbp(this.slotDisp(pointerSlot), Reg.rax);
     }
     if (rest.length > 14) throw new CompileError(`${kind}: no m�ximo 14 argumentos`);
-    this.c.useImport(nameArg.value);
+    if (nameArg.type === "StringLiteral" && !byPointer) this.c.useImport(nameArg.value);
 
     // cada argumento vai para um slot temporário do frame (a área de saída só existe no `call`)
     const temps = rest.map((arg) => {
@@ -2145,8 +2177,11 @@ export class FnGen {
       a.storeMem(Reg.rsp, 32 + 8 * (i - 4), Reg.rax);
     });
     temps.slice(0, 4).forEach((slot, i) => a.loadRbp(ARG_REGS[i]!, this.slotDisp(slot)));
-    if (kind !== "imp") temps.slice(0, 4).forEach((_, i) => a.movqToXmm(i, ARG_REGS[i]!));
-    a.callRip(this.sym.iat(nameArg.value));
+    if (kind === "impx" || kind === "impd") temps.slice(0, 4).forEach((_, i) => a.movqToXmm(i, ARG_REGS[i]!));
+    if (byPointer) {
+      a.loadRbp(Reg.rax, this.slotDisp(pointerSlot));
+      a.callReg(Reg.rax);
+    } else if (nameArg.type === "StringLiteral") a.callRip(this.sym.iat(nameArg.value));
     a.addRsp(total);
     if (kind === "impd") a.movqFromXmm(Reg.rax, 0);
   }

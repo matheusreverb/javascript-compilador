@@ -173,8 +173,167 @@ class Parser {
   parseProgram(): Program {
     const body: Stmt[] = [];
     this.hoist = [];
-    while (this.cur.type !== "eof") body.push(this.parseStatement());
+    while (this.cur.type !== "eof") body.push(...this.parseTopLevel());
     return { type: "Program", body: [...this.takeHoisted(), ...body] };
+  }
+
+  // ---------- módulos (só no topo do arquivo) ----------
+  private isContextual(word: string, t: Token = this.cur): boolean {
+    return t.type === "ident" && t.value === word;
+  }
+
+  /** nome de importação/exportação: identificador, palavra-chave ou string (`export { x as "y" }`) */
+  private moduleName(): string {
+    const t = this.cur;
+    if (t.type !== "ident" && t.type !== "keyword" && t.type !== "str") this.fail("Esperado nome");
+    this.next();
+    return t.value;
+  }
+
+  private moduleSource(): string {
+    if (!this.isContextual("from")) this.fail("Esperado 'from'");
+    this.next();
+    if (this.cur.type !== "str") this.fail("Esperado o caminho do módulo entre aspas");
+    const source = this.next().value;
+    // atributos de importação: `with { type: "json" }` (ou o antigo `assert { ... }`); ignorados, o tipo vem da extensão
+    if ((this.isContextual("with") || this.isContextual("assert")) && this.is("punct", "{", this.peek())) {
+      this.next();
+      while (!this.isPunct("}")) {
+        const t: Token = this.cur;
+        if (t.type === "eof") this.fail("Esperado '}'");
+        this.next();
+      }
+      this.next();
+    }
+    return source;
+  }
+
+  private parseTopLevel(): Stmt[] {
+    if (this.isContextual("import")) {
+      const nx = this.peek();
+      if (nx.type === "str" || nx.type === "ident" || (nx.type === "punct" && (nx.value === "{" || nx.value === "*"))) {
+        return [this.parseImport()];
+      }
+    } else if (this.isContextual("export")) {
+      return this.parseExport();
+    }
+    return [this.parseStatement()];
+  }
+
+  private parseImport(): Stmt {
+    this.next(); // import
+    if (this.cur.type === "str") {
+      const source = this.next().value;
+      this.endStatement();
+      return { type: "Import", source, defaultName: null, namespace: null, named: [] };
+    }
+    let defaultName: string | null = null;
+    let namespace: string | null = null;
+    const named: { imported: string; local: string }[] = [];
+    if (this.cur.type === "ident" && !(this.isContextual("from") && this.peek().type === "str")) {
+      defaultName = this.next().value;
+      if (!this.eatPunct(",")) {
+        const source = this.moduleSource();
+        this.endStatement();
+        return { type: "Import", source, defaultName, namespace, named };
+      }
+    }
+    if (this.eatPunct("*")) {
+      if (!this.isContextual("as")) this.fail("Esperado 'as'");
+      this.next();
+      namespace = this.expectIdent();
+    } else {
+      this.expectPunct("{");
+      while (!this.isPunct("}")) {
+        const imported = this.moduleName();
+        let local = imported;
+        if (this.isContextual("as")) {
+          this.next();
+          local = this.expectIdent();
+        }
+        named.push({ imported, local });
+        if (!this.eatPunct(",")) break;
+      }
+      this.expectPunct("}");
+    }
+    const source = this.moduleSource();
+    this.endStatement();
+    return { type: "Import", source, defaultName, namespace, named };
+  }
+
+  /** `export ...`: a declaração (se houver) vem primeiro, depois um nó `Export` com os nomes exportados */
+  private parseExport(): Stmt[] {
+    this.next(); // export
+    const exportAs = (local: string, exported: string): Stmt => ({ type: "Export", specifiers: [{ local, exported }], source: null });
+
+    if (this.isContextual("default")) {
+      this.next();
+      const t = this.cur;
+      let n = 0;
+      if (this.isContextual("async") && this.is("keyword", "function", this.peek())) n = 1;
+      const isFn = this.is("keyword", "function", this.peek(n));
+      if (isFn) {
+        n++;
+        if (this.is("punct", "*", this.peek(n))) n++;
+        if (this.peek(n).type === "ident") {
+          const decl = this.parseStatement(); // function nomeada: declaração normal
+          if (decl.type !== "FunctionDecl") this.fail("export default inválido");
+          return [decl, exportAs(decl.name, "default")];
+        }
+      } else if (t.type === "keyword" && t.value === "class") {
+        if (this.peek().type === "ident" && !this.isContextual("extends", this.peek())) {
+          const decl = this.parseStatement(); // classe nomeada
+          if (decl.type !== "VarDecl") this.fail("export default inválido");
+          return [decl, exportAs(decl.declarations[0]!.name, "default")];
+        }
+        this.classNameHint = "default";
+      }
+      const expr = this.parseAssignment();
+      this.endStatement();
+      if (expr.type === "Function" && expr.name === null) expr.name = "default";
+      return [{ type: "VarDecl", kind: "const", declarations: [{ name: "__default", init: expr }] }, exportAs("__default", "default")];
+    }
+
+    if (this.isPunct("{")) {
+      this.next();
+      const specifiers: { local: string; exported: string }[] = [];
+      while (!this.isPunct("}")) {
+        const local = this.moduleName();
+        let exported = local;
+        if (this.isContextual("as")) {
+          this.next();
+          exported = this.moduleName();
+        }
+        specifiers.push({ local, exported });
+        if (!this.eatPunct(",")) break;
+      }
+      this.expectPunct("}");
+      let source: string | null = null;
+      if (this.isContextual("from")) source = this.moduleSource();
+      this.endStatement();
+      return [{ type: "Export", specifiers, source }];
+    }
+
+    if (this.isPunct("*")) {
+      this.next();
+      let as: string | null = null;
+      if (this.isContextual("as")) {
+        this.next();
+        as = this.moduleName();
+      }
+      const source = this.moduleSource();
+      this.endStatement();
+      return [{ type: "ExportAll", source, as }];
+    }
+
+    const decl = this.parseStatement();
+    if (decl.type === "FunctionDecl") return [decl, exportAs(decl.name, decl.name)];
+    if (decl.type === "VarDecl") {
+      // `export const { a, b } = o` cria temporários `__dN` no mesmo VarDecl: não são exportados
+      const names = decl.declarations.map((d) => d.name).filter((nm) => !/^__d\d+$/.test(nm));
+      return [decl, { type: "Export", specifiers: names.map((nm) => ({ local: nm, exported: nm })), source: null }];
+    }
+    return this.fail("'export' precisa de uma declaração");
   }
 
   private parseStatement(): Stmt {

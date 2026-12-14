@@ -8,10 +8,13 @@ import { RUNTIME_SOURCE } from "../runtime/rt";
 import { CompileError } from "./errors";
 import { withPrelude } from "./prelude";
 import { FnGen } from "./fngen";
+import { fsHost, hasModuleItems, linkModules } from "./modules";
 import { loadPage, resolveEntry, type LoadedPage } from "./page";
 import {
   PAGE_IMPORT_NAMES, dynamicBss, emitPageRuntime, pageBss, pageData, type PageBss, type PageLabels,
 } from "./page-runtime";
+import { RT_AUDIO_SOURCE } from "../runtime/rt-audio";
+import { RT_GL_SOURCE } from "../runtime/rt-gl";
 import { RT_PAGE_SOURCE } from "../runtime/rt-page";
 
 export { CompileError };
@@ -31,6 +34,8 @@ export { CompileError };
 
 export interface FnInfo {
   name: string;
+  /** nome visível (`fn.name`) quando o binding foi renomeado na ligação de módulos */
+  display?: string;
   params: string[];
   /** parametro de resto (...nome), se houver */
   rest: string | null;
@@ -56,7 +61,15 @@ export interface CompileOptions {
 }
 
 export function compile(source: string, options: CompileOptions = {}): Uint8Array {
-  return new Compiler(parse(source), undefined, options).build();
+  let program = parse(source);
+  // `import`/`export` em um texto solto: só `export` (ou nada a importar) faz sentido; `import` falha com erro claro
+  if (hasModuleItems(program)) program = linkModules([{ path: "main.js", source }], { read: () => null }).program;
+  return new Compiler(program, undefined, options).build();
+}
+
+/** Compila um arquivo JS e tudo que ele importa (`import`/`export`) para um executável de console. */
+export function compileFile(path: string, options: CompileOptions = {}): Uint8Array {
+  return new Compiler(linkModules([{ path }], fsHost).program, undefined, options).build();
 }
 
 export interface PageBuild {
@@ -70,7 +83,7 @@ export function compilePage(path: string): PageBuild {
 }
 
 export function compileLoadedPage(page: LoadedPage, options: CompileOptions = {}): PageBuild {
-  const exe = new Compiler(parse(page.js), page, options).build();
+  const exe = new Compiler(page.program ?? parse(page.js), page, options).build();
   return { exe, warnings: page.model.warnings };
 }
 
@@ -95,7 +108,11 @@ export class Compiler {
     this.pageLayout = page ? (page.dynamic ? dynamicBss() : pageBss(page.model)) : undefined;
     this.analysis = analyze(program);
     this.addProgram(parse(RUNTIME_SOURCE), true);
-    if (page?.dynamic) this.addProgram(parse(RT_PAGE_SOURCE), true);
+    if (page?.dynamic) {
+      this.addProgram(parse(RT_PAGE_SOURCE), true);
+      this.addProgram(parse(RT_GL_SOURCE), true);
+      if (page.audio) this.addProgram(parse(RT_AUDIO_SOURCE), true);
+    }
     this.addProgram(program, false);
     if (page) for (const n of PAGE_IMPORT_NAMES) this.imports.add(n);
   }
@@ -108,7 +125,7 @@ export class Compiler {
         if (isSys && s.params.length > 4) throw new CompileError(`Função '${s.name}': no máximo 4 parâmetros no runtime`);
         const rest = s.rest ?? null;
         this.functions.set(s.name, {
-          name: s.name, params: s.params, rest, length: s.length ?? s.params.length, arrayEntry: !isSys && (s.params.length > 4 || rest !== null),
+          name: s.name, display: s.display, params: s.params, rest, length: s.length ?? s.params.length, arrayEntry: !isSys && (s.params.length > 4 || rest !== null),
           body: s.body, label: new Label(),
           sys: isSys, node: s, free: sys ? [] : this.analysis.free(s),
         });

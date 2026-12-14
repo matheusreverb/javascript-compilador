@@ -434,7 +434,24 @@ function __baseStyle() {
     display: "inline", color: 0x000000, background: null, fontSize: 16, bold: false, textAlign: "left", lineHeight: null,
     width: null, height: null, margin: [0, 0, 0, 0], marginAuto: [false, false], padding: [0, 0, 0, 0],
     borderWidth: 0, borderColor: 0x000000, borderBox: false, listItem: false,
+    clipX: false, clipY: false,
+    // border-radius: [[rx, ry] x 4] na ordem TL, TR, BR, BL; cada medida e { px } ou { pct }; null = cantos retos
+    radius: null,
   };
+}
+
+// 1 a 4 medidas (px/em/%) de um raio, expandidas para os 4 cantos (TL, TR, BR, BL); null se invalido
+function __radiusList(text, em) {
+  const toks = __tokenize(text.trim());
+  if (toks.length === 0 || toks.length > 4) return null;
+  const vals = [];
+  for (let i = 0; i < toks.length; i++) {
+    const v = __parseLen(toks[i], em);
+    if (v === undefined || v === "auto" || v === null) return null;
+    if ((v.px !== undefined && v.px < 0) || (v.pct !== undefined && v.pct < 0)) return null;
+    vals.push(v);
+  }
+  return __expandBox(vals);
 }
 
 const __UA = {
@@ -537,6 +554,40 @@ function __applyDecl(style, parent, d) {
     return;
   }
   if (prop === "box-sizing") { style.borderBox = lower === "border-box"; return; }
+  if (prop === "border-radius") {
+    // "a b c d / e f g h": horizontais antes da barra, verticais depois (sem barra, os dois sao iguais)
+    const parts = lower.split("/");
+    const hz = __radiusList(parts[0], style.fontSize);
+    const vt = parts.length > 1 ? __radiusList(parts[1], style.fontSize) : hz;
+    if (hz === null || vt === null) return;
+    style.radius = [[hz[0], vt[0]], [hz[1], vt[1]], [hz[2], vt[2]], [hz[3], vt[3]]];
+    return;
+  }
+  if (prop === "border-top-left-radius" || prop === "border-top-right-radius" ||
+      prop === "border-bottom-right-radius" || prop === "border-bottom-left-radius") {
+    const toks = __tokenize(lower);
+    if (toks.length < 1 || toks.length > 2) return;
+    const hz = __radiusList(toks[0], style.fontSize);
+    const vt = toks.length > 1 ? __radiusList(toks[1], style.fontSize) : hz;
+    if (hz === null || vt === null) return;
+    const idx = prop === "border-top-left-radius" ? 0 : prop === "border-top-right-radius" ? 1 : prop === "border-bottom-right-radius" ? 2 : 3;
+    if (style.radius === null) style.radius = [[{ px: 0 }, { px: 0 }], [{ px: 0 }, { px: 0 }], [{ px: 0 }, { px: 0 }], [{ px: 0 }, { px: 0 }]];
+    style.radius[idx] = [hz[0], vt[0]];
+    return;
+  }
+  if (prop === "overflow" || prop === "overflow-x" || prop === "overflow-y") {
+    // so "hidden"/"clip" recortam; "auto"/"scroll" seguem visiveis ate existir rolagem (recortar sem rolar esconderia conteudo)
+    const toks = __tokenize(lower);
+    if (toks.length === 0) return;
+    const clips = (t) => t === "hidden" || t === "clip";
+    if (prop === "overflow-x") style.clipX = clips(toks[0]);
+    else if (prop === "overflow-y") style.clipY = clips(toks[0]);
+    else {
+      style.clipX = clips(toks[0]);
+      style.clipY = clips(toks.length > 1 ? toks[1] : toks[0]);
+    }
+    return;
+  }
   if (prop === "margin" || prop === "margin-top" || prop === "margin-right" || prop === "margin-bottom" || prop === "margin-left" ||
       prop === "padding" || prop === "padding-top" || prop === "padding-right" || prop === "padding-bottom" || prop === "padding-left") {
     const isMargin = prop.startsWith("margin");

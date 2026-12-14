@@ -9,6 +9,11 @@
  * Lista de desenho (array de numeros e textos, 6 posicoes por item):
  *   [0, x, y, w, h, 0xRRGGBB]            retangulo
  *   [1, x, y, 0xRRGGBB, fonte, texto]    texto
+ *   [2, x, y, w, h, 0]                   abre um recorte (clip): o que vem depois so aparece dentro do retangulo
+ *   [3, 0, 0, 0, 0, 0]                   fecha o ultimo recorte aberto
+ *   [4, x, y, w, h, fundo]               caixa com cantos arredondados (fundo -1 = sem fundo), 18 numeros ao todo:
+ *   [rxTL, ryTL, rxTR, ryTR, rxBR, ryBR] e [rxBL, ryBL, borda, cor, 0, 0] vem logo depois (raios ja reduzidos para caber)
+ *   [5, x, y, w, h, dcDaImagem]          imagem (ver __rt_pgimg), 12 numeros ao todo: [larguraOriginal, alturaOriginal, 0, 0, 0, 0] depois
  */
 export const RT_PAGE_SOURCE = String.raw`
 let __rt_pghwnd = 0;
@@ -65,10 +70,226 @@ function __rt_pgcreate(wp) {
   return 0;
 }
 
+// ---- caixas com cantos arredondados (border-radius) ----
+// Sem suavizacao: cada linha da caixa vira faixas de FillRect; o recuo de cada canto sai da equacao da elipse em inteiros.
+// Formato (9 numeros de 8 bytes): rxTL, ryTL, rxTR, ryTR, rxBR, ryBR, rxBL, ryBL, altura. Externo em pgbase()+1280, interno (recuado
+// pela borda) 80 bytes depois.
+let __rt_pgbrush = 0;
+let __rt_gx = 0;
+let __rt_gy = 0;
+let __rt_gw = 0;
+let __rt_gh = 0;
+let __rt_gbw = 0;
+let __rt_gbgbr = 0;
+let __rt_gbcbr = 0;
+let __rt_gsc = 0;
+
+// preenche [x1, x2) x [y1, y2) com o pincel __rt_pgbrush
+function __rt_pgfillbr(x1, y1, x2, y2) {
+  if (x2 <= x1 || y2 <= y1) return 0;
+  let r = pgbase() + 152;
+  st32(r, x1);
+  st32(r + 4, y1);
+  st32(r + 8, x2);
+  st32(r + 12, y2);
+  imp("FillRect", __rt_pgdc, r, __rt_pgbrush);
+  return 0;
+}
+
+// raiz quadrada inteira (piso)
+function __rt_isqrt(n) {
+  if (n <= 0) return 0;
+  let x = n;
+  let y = (x + 1) >> 1;
+  while (y < x) {
+    x = y;
+    y = (x + n / x) >> 1;
+  }
+  return x;
+}
+
+// quantos pixels o contorno de um canto (elipse rx x ry) recua na linha k (0 = a linha junto a borda do canto)
+function __rt_cinset(rx, ry, k) {
+  if (rx <= 0 || ry <= 0 || k >= ry || k < 0) return 0;
+  let d = 2 * ry - 2 * k - 1;
+  let s16 = __rt_isqrt((4 * ry * ry - d * d) * 256);
+  let num = 32 * ry * rx - rx * s16 - 16 * ry;
+  if (num <= 0) return 0;
+  let den = 32 * ry;
+  return (num + den - 1) / den;
+}
+
+// recuo do formato s na linha y (0 = topo); side 0 = esquerda, 1 = direita
+function __rt_rbins(s, y, side) {
+  let rx1 = ld64(s);
+  let ry1 = ld64(s + 8);
+  let rx2 = ld64(s + 48);
+  let ry2 = ld64(s + 56);
+  if (side == 1) {
+    rx1 = ld64(s + 16);
+    ry1 = ld64(s + 24);
+    rx2 = ld64(s + 32);
+    ry2 = ld64(s + 40);
+  }
+  let h = ld64(s + 64);
+  let a = 0;
+  if (y < ry1) a = __rt_cinset(rx1, ry1, y);
+  if (y >= h - ry2) {
+    let b = __rt_cinset(rx2, ry2, h - 1 - y);
+    if (b > a) a = b;
+  }
+  return a;
+}
+
+// pinta a linha y (0 = topo da caixa) da caixa atual: borda nas pontas, fundo no meio
+function __rt_rbrow(y) {
+  let sc = __rt_gsc;
+  let bw = __rt_gbw;
+  let w = __rt_gw;
+  let ay = __rt_gy + y;
+  let lo = __rt_rbins(sc, y, 0);
+  let ro = w - __rt_rbins(sc, y, 1);
+  if (bw > 0 && (y < bw || y >= __rt_gh - bw)) {
+    __rt_pgbrush = __rt_gbcbr;
+    __rt_pgfillbr(__rt_gx + lo, ay, __rt_gx + ro, ay + 1);
+    return 0;
+  }
+  let li = lo;
+  let ri = ro;
+  if (bw > 0) {
+    li = bw + __rt_rbins(sc + 80, y - bw, 0);
+    ri = w - bw - __rt_rbins(sc + 80, y - bw, 1);
+    if (li < lo) li = lo;
+    if (ri > ro) ri = ro;
+    if (li > ri) li = ri;
+    __rt_pgbrush = __rt_gbcbr;
+    __rt_pgfillbr(__rt_gx + lo, ay, __rt_gx + li, ay + 1);
+    __rt_pgfillbr(__rt_gx + ri, ay, __rt_gx + ro, ay + 1);
+  }
+  if (__rt_gbgbr != 0) {
+    __rt_pgbrush = __rt_gbgbr;
+    __rt_pgfillbr(__rt_gx + li, ay, __rt_gx + ri, ay + 1);
+  }
+  return 0;
+}
+
+// item 4 da lista (18 numeros): ver o formato no inicio do arquivo
+function __rt_pgrbox(p) {
+  let sc = pgbase() + 1280;
+  let x = f2i(ld64(p + 8));
+  let y = f2i(ld64(p + 16));
+  let w = f2i(ld64(p + 24));
+  let h = f2i(ld64(p + 32));
+  let bg = f2i(ld64(p + 40));
+  let bw = f2i(ld64(p + 112));
+  let bc = f2i(ld64(p + 120));
+  if (w <= 0 || h <= 0) return 0;
+  let k = 0;
+  while (k < 6) {
+    st64(sc + k * 8, f2i(ld64(p + 48 + k * 8)));
+    k = k + 1;
+  }
+  st64(sc + 48, f2i(ld64(p + 96)));
+  st64(sc + 56, f2i(ld64(p + 104)));
+  st64(sc + 64, h);
+  // formato interno: cada raio diminui pela espessura da borda
+  k = 0;
+  while (k < 8) {
+    let v = ld64(sc + k * 8) - bw;
+    if (v < 0) v = 0;
+    st64(sc + 80 + k * 8, v);
+    k = k + 1;
+  }
+  st64(sc + 144, h - 2 * bw);
+  __rt_gx = x;
+  __rt_gy = y;
+  __rt_gw = w;
+  __rt_gh = h;
+  __rt_gbw = bw;
+  __rt_gsc = sc;
+  __rt_gbgbr = 0;
+  __rt_gbcbr = 0;
+  if (bg >= 0) __rt_gbgbr = imp("CreateSolidBrush", __rt_pgcolor(bg));
+  if (bw > 0) __rt_gbcbr = imp("CreateSolidBrush", __rt_pgcolor(bc));
+  // zonas dos cantos (linha a linha) em cima e embaixo; o meio e igual em todas as linhas e sai em faixas
+  let zt = ld64(sc + 8);
+  if (ld64(sc + 24) > zt) zt = ld64(sc + 24);
+  if (bw > zt) zt = bw;
+  let zb = ld64(sc + 40);
+  if (ld64(sc + 56) > zb) zb = ld64(sc + 56);
+  if (bw > zb) zb = bw;
+  if (zt > h) zt = h;
+  if (zb > h - zt) zb = h - zt;
+  k = 0;
+  while (k < zt) {
+    __rt_rbrow(k);
+    k = k + 1;
+  }
+  k = h - zb;
+  while (k < h) {
+    __rt_rbrow(k);
+    k = k + 1;
+  }
+  if (h - zb > zt) {
+    let y1 = y + zt;
+    let y2 = y + h - zb;
+    if (bw > 0) {
+      __rt_pgbrush = __rt_gbcbr;
+      __rt_pgfillbr(x, y1, x + bw, y2);
+      __rt_pgfillbr(x + w - bw, y1, x + w, y2);
+    }
+    if (__rt_gbgbr != 0) {
+      __rt_pgbrush = __rt_gbgbr;
+      __rt_pgfillbr(x + bw, y1, x + w - bw, y2);
+    }
+  }
+  if (__rt_gbgbr != 0) imp("DeleteObject", __rt_gbgbr);
+  if (__rt_gbcbr != 0) imp("DeleteObject", __rt_gbcbr);
+  return 0;
+}
+
+// ---- imagens ----
+// Cada imagem vira um bitmap de 32 bits (DIB) num DC proprio, com os canais ja multiplicados pelo alfa (o que o AlphaBlend pede).
+// data = string cujos bytes sao r, g, b, a de cada pixel (ver src/image/embed.ts); devolve o DC (o bitmap vive ate o programa acabar).
+// Estruturas em pgbase()+1536: BITMAPINFOHEADER (40 bytes) e, em +48, o ponteiro dos pixels que o Windows devolve.
+function __rt_pgimg(data, w, h) {
+  let src = __rt_textptr(data);
+  let iw = f2i(w);
+  let ih = f2i(h);
+  let b = pgbase() + 1536;
+  st64(b, 0);
+  st64(b + 8, 0);
+  st64(b + 16, 0);
+  st64(b + 24, 0);
+  st64(b + 32, 0);
+  st32(b, 40);
+  st32(b + 4, iw);
+  st32(b + 8, 0 - ih);
+  st32(b + 12, 1 | (32 << 16));
+  st64(b + 48, 0);
+  let dc = imp("CreateCompatibleDC", 0);
+  let bmp = imp("CreateDIBSection", dc, b, 0, b + 48, 0, 0);
+  imp("SelectObject", dc, bmp);
+  let bits = ld64(b + 48);
+  let n = iw * ih;
+  let i = 0;
+  while (i < n) {
+    let px = ld64(src + i * 4) & 4294967295;
+    let a = (px >> 24) & 255;
+    let r = ((px & 255) * a + 127) / 255;
+    let g = (((px >> 8) & 255) * a + 127) / 255;
+    let bl = (((px >> 16) & 255) * a + 127) / 255;
+    st32(bits + i * 4, bl | (g << 8) | (r << 16) | (a << 24));
+    i = i + 1;
+  }
+  return i2f(dc);
+}
+
 function __rt_pgpaint(hw) {
   let b = pgbase();
   let ps = b + 168;
   let hdc = imp("BeginPaint", hw, ps);
+  if (__rt_glcc > 0) __rt_glpresent();
   let mdc = imp("CreateCompatibleDC", hdc);
   let bmp = imp("CreateCompatibleBitmap", hdc, __rt_pgw, __rt_pgh);
   let old = imp("SelectObject", mdc, bmp);
@@ -84,16 +305,38 @@ function __rt_pgpaint(hw) {
     let i = 0;
     while (i + 6 <= n) {
       let p = d + i * 8;
-      if (f2i(ld64(p)) == 0) {
+      let kind = f2i(ld64(p));
+      let step = 6;
+      if (kind == 0) {
         __rt_pgcol = __rt_pgcolor(f2i(ld64(p + 40)));
         __rt_pgrect(f2i(ld64(p + 8)), f2i(ld64(p + 16)), f2i(ld64(p + 24)), f2i(ld64(p + 32)));
+      } else if (kind == 2) {
+        // abre um recorte: so aparece o que cair dentro (interseccao com os recortes ja abertos)
+        imp("SaveDC", mdc);
+        let cx = f2i(ld64(p + 8));
+        let cy = f2i(ld64(p + 16));
+        imp("IntersectClipRect", mdc, cx, cy, cx + f2i(ld64(p + 24)), cy + f2i(ld64(p + 32)));
+      } else if (kind == 3) {
+        imp("RestoreDC", mdc, 0 - 1);
+      } else if (kind == 4) {
+        __rt_pgrbox(p);
+        step = 18;
+      } else if (kind == 5) {
+        // imagem: AlphaBlend do DC da imagem para a area (escala e transparencia ficam com o Windows; o recorte vale)
+        let idc = f2i(ld64(p + 40));
+        let dw = f2i(ld64(p + 24));
+        let dh = f2i(ld64(p + 32));
+        if (idc != 0 && dw > 0 && dh > 0) {
+          imp("AlphaBlend", mdc, f2i(ld64(p + 8)), f2i(ld64(p + 16)), dw, dh, idc, 0, 0, f2i(ld64(p + 48)), f2i(ld64(p + 56)), 33488896);
+        }
+        step = 12;
       } else {
         let s = __rt_tostr(ld64(p + 40)) & 0xFFFFFFFFFFFF;
         imp("SelectObject", mdc, f2i(ld64(p + 32)));
         imp("SetTextColor", mdc, __rt_pgcolor(f2i(ld64(p + 24))));
         imp("TextOutW", mdc, f2i(ld64(p + 8)), f2i(ld64(p + 16)), s + 8, ld64(s));
       }
-      i = i + 6;
+      i = i + step;
     }
   }
   imp("BitBlt", hdc, 0, 0, __rt_pgw, __rt_pgh, mdc, 0, 0, 13369376);

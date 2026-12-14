@@ -22,7 +22,12 @@ export type Expr =
 
 export type Stmt =
   | { type: "VarDecl"; kind: "var" | "let" | "const"; declarations: { name: string; init: Expr | null }[] }
-  | { type: "FunctionDecl"; name: string; params: string[]; rest?: string | null; length?: number; body: Stmt[] }
+  /** `display`: nome visível (`fn.name`) quando o ligador de módulos renomeou o binding por colisão */
+  | { type: "FunctionDecl"; name: string; display?: string; params: string[]; rest?: string | null; length?: number; body: Stmt[] }
+  /** módulos: só aparecem no topo de um arquivo e somem na ligação (`src/compiler/modules.ts`) */
+  | { type: "Import"; source: string; defaultName: string | null; namespace: string | null; named: { imported: string; local: string }[] }
+  | { type: "Export"; specifiers: { local: string; exported: string }[]; source: string | null }
+  | { type: "ExportAll"; source: string; as: string | null }
   | { type: "Return"; argument: Expr | null }
   | { type: "If"; test: Expr; consequent: Stmt; alternate: Stmt | null }
   | { type: "While"; test: Expr; body: Stmt }

@@ -278,6 +278,7 @@ class __Element extends __Node {
     this._ds = null;
     this._box = null;
     this._sty = null;
+    this._gl = null;
   }
   get tagName() { return this.tag.toUpperCase(); }
   get nodeName() { return this.tag.toUpperCase(); }
@@ -290,6 +291,32 @@ class __Element extends __Node {
   set hidden(v) { if (v) this.setAttribute("hidden", ""); else this.removeAttribute("hidden"); }
   get title() { return this.attrs.title === undefined ? "" : this.attrs.title; }
   set title(v) { this.setAttribute("title", v); }
+  // <img>: src reflete o atributo; o tamanho natural vem do PNG embutido (0 se a imagem nao foi encontrada)
+  get src() { return this.attrs.src === undefined ? "" : this.attrs.src; }
+  set src(v) { this.setAttribute("src", v); }
+  get alt() { return this.attrs.alt === undefined ? "" : this.attrs.alt; }
+  set alt(v) { this.setAttribute("alt", v); }
+  get naturalWidth() { const i = __imgInfo(this); return i === null ? 0 : i.w; }
+  get naturalHeight() { const i = __imgInfo(this); return i === null ? 0 : i.h; }
+  get complete() { return true; }
+  get width() { return this._imgSize(0); }
+  set width(v) { this.setAttribute("width", v); if (this._gl !== null) this._gl._resized(); }
+  get height() { return this._imgSize(1); }
+  set height(v) { this.setAttribute("height", v); if (this._gl !== null) this._gl._resized(); }
+  getContext(type, attrs) {
+    if (this.tag !== "canvas") return null;
+    if (this._gl !== null) return type === "webgl" || type === "experimental-webgl" ? this._gl : null;
+    if (__glHook === null || (type !== "webgl" && type !== "experimental-webgl")) return null;
+    this._gl = __glHook(this, attrs);
+    return this._gl;
+  }
+  _imgSize(k) {
+    const a = parseFloat(this.attrs[k === 0 ? "width" : "height"]);
+    if (!isNaN(a)) return a;
+    if (this.tag === "canvas") return k === 0 ? 300 : 150;
+    const i = __imgInfo(this);
+    return i === null ? 0 : k === 0 ? i.w : i.h;
+  }
   getAttribute(name) { const v = this.attrs[String(name).toLowerCase()]; return v === undefined ? null : v; }
   setAttribute(name, value) { this.attrs[String(name).toLowerCase()] = String(value); __mark(); }
   removeAttribute(name) { delete this.attrs[String(name).toLowerCase()]; __mark(); }
@@ -792,7 +819,28 @@ function __domInline(k, fn) {
   if (e !== undefined) e.el._setOn(e.type, fn);
 }
 
-function __domBoot(html, links) {
+// imagens embutidas na compilacao: { "caminho": [largura, altura, pixels] }; o bitmap nativo so e criado no primeiro uso
+let __images = {};
+const __imgCache = {};
+let __glHook = null; // preenchido pelo prelude do WebGL (so existe se o JS usa getContext)
+function __imgInfo(el) {
+  if (el.tag === "canvas") {
+    // <canvas>: o tamanho vem dos atributos (padrao 300x150) e o bitmap, do contexto WebGL (se houver)
+    const g = el._gl;
+    return { w: el._imgSize(0), h: el._imgSize(1), hdc: g === null ? 0 : __gldc(g._cv), data: null };
+  }
+  const src = el.attrs.src;
+  if (src === undefined) return null;
+  const hit = __imgCache[src];
+  if (hit !== undefined) return hit;
+  const raw = __images[src];
+  const info = raw === undefined ? null : { w: raw[0], h: raw[1], hdc: __pgimg(raw[2], raw[0], raw[1]), data: raw[2] };
+  __imgCache[src] = info;
+  return info;
+}
+
+function __domBoot(html, links, images) {
+  __images = images;
   __inlineList = [];
   __parseHtmlInto(document, html);
   const found = __inlineList;

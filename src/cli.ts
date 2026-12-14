@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
-import { CompileError, compile, compilePage } from "./compiler/compile";
+import { CompileError, compileFile, compilePage } from "./compiler/compile";
 import { SyntaxError_ } from "./js/lexer";
 
 const args = process.argv.slice(2);
@@ -31,7 +31,7 @@ try {
     exe = result.exe;
     for (const w of result.warnings) console.warn(`aviso: ${w}`);
   } else {
-    exe = compile(readFileSync(input, "utf8"));
+    exe = compileFile(input);
   }
   mkdirSync(dirname(output), { recursive: true });
   writeFileSync(output, exe);

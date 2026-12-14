@@ -43,10 +43,36 @@ function __textOf(node) {
 
 const __SKIP = { head: 1, script: 1, style: 1, title: 1, meta: 1, link: 1, template: 1 };
 
+// Raios dos cantos de uma caixa w x h: [rxTL, ryTL, rxTR, ryTR, rxBR, ryBR, rxBL, ryBL], inteiros. Porcentagem vale sobre a
+// largura (horizontal) e a altura (vertical); se a soma dos raios de um lado passa do lado, todos diminuem pelo mesmo fator (CSS).
+function __radii(s, w, h) {
+  const r = s.radius;
+  const out = [];
+  for (let c = 0; c < 4; c++) {
+    const a = r[c][0];
+    const b = r[c][1];
+    out.push(Math.max(0, a.px !== undefined ? a.px : (a.pct / 100) * w));
+    out.push(Math.max(0, b.px !== undefined ? b.px : (b.pct / 100) * h));
+  }
+  let f = 1;
+  const top = out[0] + out[2];
+  const bottom = out[6] + out[4];
+  const left = out[1] + out[7];
+  const right = out[3] + out[5];
+  if (top > w) f = Math.min(f, w / top);
+  if (bottom > w) f = Math.min(f, w / bottom);
+  if (left > h) f = Math.min(f, h / left);
+  if (right > h) f = Math.min(f, h / right);
+  for (let i = 0; i < 8; i++) out[i] = Math.round(out[i] * f);
+  return out;
+}
+
 class __Layouter {
   constructor() {
     this.items = [];
     this.hits = [];
+    // recorte (overflow: hidden) aberto no ponto atual: lista encadeada (parent), usada no hit-test
+    this.clip = null;
   }
   resolve(len, base) {
     if (len === null) return null;
@@ -62,7 +88,10 @@ class __Layouter {
     const pb = s.padding[2];
     const pl = s.padding[3];
     const extraW = pl + pr + 2 * bw;
-    const specifiedW = this.resolve(s.width, availW);
+    let specifiedW = this.resolve(s.width, availW);
+    // <img> como bloco: o tamanho do conteudo vem da imagem
+    const im = el.tag === "img" || el.tag === "canvas" ? this.imgBox(el, s, availW) : null;
+    if (im !== null) specifiedW = s.borderBox ? im.w + extraW : im.w;
     let contentW;
     if (specifiedW !== null) contentW = s.borderBox ? specifiedW - extraW : specifiedW;
     else contentW = availW - s.margin[1] - s.margin[3] - extraW;
@@ -81,25 +110,49 @@ class __Layouter {
 
     const decor = [];
     let bgItem = null;
-    if (bw > 0) {
-      for (let k = 0; k < 4; k++) decor.push({ kind: "rect", x: boxX, y: y, w: boxW, h: 0, color: s.borderColor });
+    let rbox = null;
+    if (s.radius !== null) {
+      // border-radius: fundo e borda saem num item so (o runtime pinta os cantos); a altura e os raios saem no fim
+      rbox = { kind: "rbox", x: boxX, y: y, w: boxW, h: 0, bg: s.background !== null ? s.background : -1, r: null, bw: bw, bc: s.borderColor };
+      this.items.push(rbox);
+    } else {
+      if (bw > 0) {
+        for (let k = 0; k < 4; k++) decor.push({ kind: "rect", x: boxX, y: y, w: boxW, h: 0, color: s.borderColor });
+      }
+      if (s.background !== null) bgItem = { kind: "rect", x: boxX + bw, y: y + bw, w: Math.max(0, boxW - 2 * bw), h: 0, color: s.background };
+      if (bgItem !== null) this.items.push(bgItem);
+      for (let k = 0; k < decor.length; k++) this.items.push(decor[k]);
     }
-    if (s.background !== null) bgItem = { kind: "rect", x: boxX + bw, y: y + bw, w: Math.max(0, boxW - 2 * bw), h: 0, color: s.background };
-    if (bgItem !== null) this.items.push(bgItem);
-    for (let k = 0; k < decor.length; k++) this.items.push(decor[k]);
 
     const contentX = boxX + bw + pl;
     const contentY = y + bw + pt;
+    // overflow: hidden/clip: o que passar da borda interna (padding box) nao aparece nem recebe o mouse
+    const outerClip = this.clip;
+    let clipItem = null;
+    if (s.clipX || s.clipY) {
+      clipItem = { kind: "clip", x: boxX + bw, y: y + bw, w: Math.max(0, boxW - 2 * bw), h: 0, parent: outerClip };
+      if (!s.clipX) { clipItem.x = -1000000; clipItem.w = 2000000; }
+      this.items.push(clipItem);
+      this.clip = clipItem;
+    }
     const bottom = this.layoutChildren(el, s, contentX, contentY, contentW);
 
     let contentH = bottom - contentY;
     const specifiedH = this.resolve(s.height, 0);
     if (specifiedH !== null) contentH = s.borderBox ? specifiedH - pt - pb - 2 * bw : specifiedH;
+    if (im !== null) {
+      contentH = im.h;
+      if (im.img !== null && im.w > 0 && im.h > 0) this.items.push({ kind: "img", x: contentX, y: contentY, w: contentW, h: im.h, img: im.img });
+    }
     contentH = Math.max(0, Math.round(contentH));
     const boxH = contentH + pt + pb + 2 * bw;
 
+    if (rbox !== null) {
+      rbox.h = boxH;
+      rbox.r = __radii(s, boxW, boxH);
+    }
     if (bgItem !== null) bgItem.h = Math.max(0, boxH - 2 * bw);
-    if (bw > 0) {
+    if (decor.length > 0) {
       decor[0].h = bw;
       decor[1].y = y + boxH - bw;
       decor[1].h = bw;
@@ -109,8 +162,14 @@ class __Layouter {
       decor[3].w = bw;
       decor[3].h = boxH;
     }
+    if (clipItem !== null) {
+      if (s.clipY) clipItem.h = Math.max(0, boxH - 2 * bw);
+      else { clipItem.y = -1000000; clipItem.h = 2000000; }
+      this.items.push({ kind: "unclip" });
+      this.clip = outerClip;
+    }
     el._box = { x: boxX, y: y, w: boxW, h: boxH };
-    this.hits[hitAt] = { el: el, x: boxX, y: y, w: boxW, h: boxH };
+    this.hits[hitAt] = { el: el, x: boxX, y: y, w: boxW, h: boxH, clip: outerClip };
     return y + boxH;
   }
 
@@ -189,12 +248,39 @@ class __Layouter {
         out.push({ kind: "br", style: s });
         continue;
       }
-      if (s.display === "inline-block") {
+      if (s.display === "inline-block" || node.tag === "img" || node.tag === "canvas") {
         out.push(this.boxAtom(node, s));
         continue;
       }
       this.collectInline(node.childNodes, out, node);
     }
+  }
+
+  // tamanho do conteudo de um <img> (sem padding/borda): CSS width/height, senao os atributos, senao o tamanho natural;
+  // se so um dos lados e dado, o outro segue a proporcao da imagem
+  imgBox(el, s, availW) {
+    const info = __imgInfo(el);
+    const extraW = s.padding[1] + s.padding[3] + 2 * s.borderWidth;
+    const extraH = s.padding[0] + s.padding[2] + 2 * s.borderWidth;
+    const nw = info !== null ? info.w : 0;
+    const nh = info !== null ? info.h : 0;
+    let w = null;
+    let h = null;
+    const sw = this.resolve(s.width, availW);
+    const sh = this.resolve(s.height, 0);
+    // no <canvas> os atributos width/height sao o tamanho do desenho (ja em nw/nh), nao um pedido de tamanho na tela
+    const aw = el.tag === "canvas" ? NaN : parseFloat(el.attrs.width);
+    const ah = el.tag === "canvas" ? NaN : parseFloat(el.attrs.height);
+    if (sw !== null) w = s.borderBox ? sw - extraW : sw;
+    else if (!isNaN(aw)) w = aw;
+    if (sh !== null) h = s.borderBox ? sh - extraH : sh;
+    else if (!isNaN(ah)) h = ah;
+    if (w === null && h === null) {
+      w = nw;
+      h = nh;
+    } else if (h === null) h = nw > 0 ? (w * nh) / nw : nh;
+    else if (w === null) w = nh > 0 ? (h * nw) / nh : nw;
+    return { w: Math.max(0, Math.round(w)), h: Math.max(0, Math.round(h)), img: info };
   }
 
   boxAtom(el, s) {
@@ -204,12 +290,17 @@ class __Layouter {
     const pr = s.padding[1];
     const pb = s.padding[2];
     const pl = s.padding[3];
+    if (el.tag === "img" || el.tag === "canvas") {
+      const im = this.imgBox(el, s, 0);
+      const iw = im.w + pl + pr + 2 * bw;
+      return { kind: "box", el: el, style: s, width: iw + s.margin[1] + s.margin[3], innerW: iw, height: im.h + pt + pb + 2 * bw, text: "", img: im.img, imgW: im.w, imgH: im.h };
+    }
     const specW = this.resolve(s.width, 0);
     const specH = this.resolve(s.height, 0);
     const tw = __textW(text, s.fontSize, s.bold);
     const width = Math.round(specW !== null ? (s.borderBox ? specW : specW + pl + pr + 2 * bw) : tw + pl + pr + 2 * bw);
     const height = Math.round(specH !== null ? (s.borderBox ? specH : specH + pt + pb + 2 * bw) : __lineH(s) + pt + pb + 2 * bw);
-    return { kind: "box", el: el, style: s, width: width + s.margin[1] + s.margin[3], innerW: width, height: height, text: text };
+    return { kind: "box", el: el, style: s, width: width + s.margin[1] + s.margin[3], innerW: width, height: height, text: text, img: null, imgW: 0, imgH: 0 };
   }
 
   // quebra em linhas, alinha e emite; devolve a altura usada
@@ -267,7 +358,7 @@ class __Layouter {
     const self = this;
     const flushHit = () => {
       if (hit !== null) {
-        self.hits.push({ el: hit.el, x: Math.round(hit.x0), y: Math.round(top), w: Math.max(1, Math.round(hit.x1 - hit.x0)), h: lineH });
+        self.hits.push({ el: hit.el, x: Math.round(hit.x0), y: Math.round(top), w: Math.max(1, Math.round(hit.x1 - hit.x0)), h: lineH, clip: self.clip });
         hit = null;
       }
     };
@@ -314,13 +405,20 @@ class __Layouter {
   emitInlineBox(a, x, y) {
     const s = a.style;
     const bw = s.borderWidth;
-    if (s.background !== null) this.items.push({ kind: "rect", x: x + bw, y: y + bw, w: Math.max(0, a.innerW - 2 * bw), h: Math.max(0, a.height - 2 * bw), color: s.background });
-    if (bw > 0) {
-      const c = s.borderColor;
-      this.items.push({ kind: "rect", x: x, y: y, w: a.innerW, h: bw, color: c });
-      this.items.push({ kind: "rect", x: x, y: y + a.height - bw, w: a.innerW, h: bw, color: c });
-      this.items.push({ kind: "rect", x: x, y: y, w: bw, h: a.height, color: c });
-      this.items.push({ kind: "rect", x: x + a.innerW - bw, y: y, w: bw, h: a.height, color: c });
+    if (s.radius !== null) {
+      this.items.push({ kind: "rbox", x: x, y: y, w: a.innerW, h: a.height, bg: s.background !== null ? s.background : -1, r: __radii(s, a.innerW, a.height), bw: bw, bc: s.borderColor });
+    } else {
+      if (s.background !== null) this.items.push({ kind: "rect", x: x + bw, y: y + bw, w: Math.max(0, a.innerW - 2 * bw), h: Math.max(0, a.height - 2 * bw), color: s.background });
+      if (bw > 0) {
+        const c = s.borderColor;
+        this.items.push({ kind: "rect", x: x, y: y, w: a.innerW, h: bw, color: c });
+        this.items.push({ kind: "rect", x: x, y: y + a.height - bw, w: a.innerW, h: bw, color: c });
+        this.items.push({ kind: "rect", x: x, y: y, w: bw, h: a.height, color: c });
+        this.items.push({ kind: "rect", x: x + a.innerW - bw, y: y, w: bw, h: a.height, color: c });
+      }
+    }
+    if (a.img !== null && a.imgW > 0 && a.imgH > 0) {
+      this.items.push({ kind: "img", x: x + bw + s.padding[3], y: y + bw + s.padding[0], w: a.imgW, h: a.imgH, img: a.img });
     }
     if (a.text !== "") {
       const tw = __textW(a.text, s.fontSize, s.bold);
@@ -331,7 +429,7 @@ class __Layouter {
       });
     }
     a.el._box = { x: x, y: y, w: a.innerW, h: a.height };
-    this.hits.push({ el: a.el, x: x, y: y, w: a.innerW, h: a.height });
+    this.hits.push({ el: a.el, x: x, y: y, w: a.innerW, h: a.height, clip: this.clip });
   }
 }
 
@@ -382,6 +480,20 @@ function __relayout() {
     const it = m.items[i];
     if (it.kind === "rect") {
       dl.push(0, it.x, it.y, it.w, it.h, it.color);
+    } else if (it.kind === "clip") {
+      dl.push(2, it.x, it.y, it.w, it.h, 0);
+    } else if (it.kind === "unclip") {
+      dl.push(3, 0, 0, 0, 0, 0);
+    } else if (it.kind === "img") {
+      // 2 grupos de 6: [5, x, y, w, h, bitmap] [largura da imagem, altura da imagem, 0, 0, 0, 0]
+      dl.push(5, it.x, it.y, it.w, it.h, it.img.hdc);
+      dl.push(it.img.w, it.img.h, 0, 0, 0, 0);
+    } else if (it.kind === "rbox") {
+      // 3 grupos de 6: [4, x, y, w, h, fundo(-1 = nenhum)] [TL, TR, BR: rx, ry] [BL: rx, ry, borda, cor da borda]
+      const r = it.r;
+      dl.push(4, it.x, it.y, it.w, it.h, it.bg);
+      dl.push(r[0], r[1], r[2], r[3], r[4], r[5]);
+      dl.push(r[6], r[7], it.bw, it.bc, 0, 0);
     } else {
       dl.push(1, it.x, it.y, it.color, __fontOf(it.size, it.bold), it.text);
     }
@@ -398,12 +510,19 @@ function __relayoutNow() { if (__dirty || __model === null) __relayout(); }
 function __pgflush() { if (__started && __dirty) __relayout(); }
 
 // ---------- mouse ----------
+// o ponto esta dentro de todos os recortes (overflow: hidden) que cercam o item?
+function __clipOk(c, x, y) {
+  for (; c !== null; c = c.parent) {
+    if (x < c.x || x >= c.x + c.w || y < c.y || y >= c.y + c.h) return false;
+  }
+  return true;
+}
 function __hitTest(x, y) {
   __relayoutNow();
   const hits = __model.hits;
   for (let i = hits.length - 1; i >= 0; i--) {
     const h = hits[i];
-    if (x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h) return h.el;
+    if (x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h && __clipOk(h.clip, x, y)) return h.el;
   }
   return document.body;
 }

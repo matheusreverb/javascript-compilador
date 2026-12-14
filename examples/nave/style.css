@@ -1,0 +1,6 @@
+body { width: 640px; margin: 12px; background-color: #151a26; color: #e6e6e6; font-size: 14px; }
+h1 { font-size: 22px; margin-bottom: 4px; }
+#info { color: #9aa4b8; }
+#hud { color: #ffd45a; font-weight: bold; }
+#tela { width: 640px; height: 400px; }
+#msg { color: #ff6b6b; font-weight: bold; }

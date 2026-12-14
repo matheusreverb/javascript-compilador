@@ -80,13 +80,13 @@ describe("layout", () => {
 
   it("usa o título do documento, ignora display:none e avisa sobre tags não suportadas", () => {
     const loaded = buildPage(
-      `<html><head><title>Minha Página</title></head><body><p style="display:none">oculto</p><img src="a.png"><p>visível</p></body></html>`,
+      `<html><head><title>Minha Página</title></head><body><p style="display:none">oculto</p><table></table><p>visível</p></body></html>`,
       ".",
       () => "",
     );
     expect(loaded.model.title).toBe("Minha Página");
     expect(texts(loaded.model).map((t) => t.text)).toEqual(["visível"]);
-    expect(loaded.model.warnings.some((w) => w.includes("<img>"))).toBe(true);
+    expect(loaded.model.warnings.some((w) => w.includes("<table>"))).toBe(true);
   });
 
   it("lê CSS e JS de arquivos referenciados e onclick inline", () => {
