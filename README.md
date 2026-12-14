@@ -169,3 +169,7 @@ de `0.00001`), inteiros acima de 2^63 também; `Math.round(-0.2)` não devolve `
 - [ ] Otimização do código gerado (alocação de registradores) e backend WebAssembly
 - [x] Módulos `import`/`export` (ligados na compilação; arquivos `.js` e `<script type="module">`)
 - [ ] Mais JS: `eval` via interpretador embutido, `import()` dinâmico, TypeScript (tipos como dicas)
+
+## Licença
+
+[Apache License 2.0](LICENSE). O compilador é livre para usar, modificar e distribuir, inclusive em projetos comerciais; os programas que você compila com ele são seus e podem ter a licença que você quiser. Como cada .exe carrega partes do runtime deste projeto, quem distribuir o executável deve manter o aviso de copyright e uma cópia da licença (arquivos LICENSE e NOTICE), como pede a Apache-2.0.
