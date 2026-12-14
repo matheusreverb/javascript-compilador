@@ -142,9 +142,23 @@ export class Compiler {
     }
   }
 
-  /** Tamanho total do bss (globais do JS + area do runtime de pagina): raiz do coletor de lixo. */
+  /** Celulas de cache inline (uma por acesso `o.nome`): indices pequenos, ficam no fim do bss. */
+  private icCount = 0;
+  /** total de celulas do ultimo passo de geracao completo (o passo de ensaio descobre o tamanho do bss) */
+  private icTotal = 0;
+
+  /** Tamanho total do bss (globais do JS + area do runtime de pagina + caches inline): raiz do coletor de lixo. */
   get bssBytes(): number {
+    return this.icBase + this.icTotal * 8;
+  }
+
+  private get icBase(): number {
     return this.globals.size * 8 + (this.pageLayout?.size ?? 0);
+  }
+
+  /** Reserva uma celula de cache inline e devolve o offset dela dentro do bss. */
+  newIc(): number {
+    return this.icBase + this.icCount++ * 8;
   }
 
   /** Offset (dentro do bss) onde começa a área do runtime de página, logo após as globais do JS. */
@@ -178,11 +192,13 @@ export class Compiler {
     this.pending = [];
     this.queued = new Set();
     this.rt = newPageLabels();
+    this.icCount = 0;
 
     new FnGen(this, asm, sym, true).compileMain(this.runtimeBody, this.mainBody);
     for (const fn of this.functions.values()) new FnGen(this, asm, sym, false).compileFunction(fn);
     // funções anônimas/aninhadas são descobertas durante a geração; compila até a fila esvaziar
     while (this.pending.length > 0) new FnGen(this, asm, sym, false).compileFunction(this.pending.shift()!);
+    this.icTotal = Math.max(this.icTotal, this.icCount);
     if (this.page) {
       const dynamic = this.page.dynamic;
       emitPageRuntime(

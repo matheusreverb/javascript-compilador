@@ -6,6 +6,12 @@ import type { Compiler, FnInfo } from "./compile";
 import { CompileError } from "./errors";
 
 const ARG_REGS: Register[] = [Reg.rcx, Reg.rdx, Reg.r8, Reg.r9];
+/** Registradores que o Windows x64 manda a funcao chamada preservar: guardam as variaveis locais mais usadas. */
+const VAR_REGS: Register[] = [Reg.rbx, Reg.rsi, Reg.rdi, Reg.r12, Reg.r13, Reg.r14, Reg.r15];
+/** Quantos blocos de pilha de handler (try) guardam: anterior, rsp, rbp, catch + os registradores de variaveis */
+const TRY_SLOTS = 4 + VAR_REGS.length;
+/** estatisticas da alocacao de registradores (depuracao e testes): funcoes compiladas e as que usaram registradores */
+export const regStats = { functions: 0, withRegs: 0, vars: 0 };
 
 // Codificação dos valores (NaN-boxing); ver src/runtime/rt.ts
 export const TAG_BOOL = 0xfff9000000000000n;
@@ -24,6 +30,11 @@ const f64bits = (n: number): bigint => {
 const INLINE_ARITH = new Set(["+", "-", "*", "/"]);
 const INLINE_BITWISE = new Set(["&", "|", "^", "<<", ">>", ">>>"]);
 const REL_FAST = new Set(["<", "<=", ">", ">="]);
+/** sys: operador de comparacao -> [condicao verdadeira, condicao falsa] depois de `cmp rax, rcx` */
+const SYS_COMPARE = new Map<string, [Condition, Condition]>([
+  ["==", [Cond.e, Cond.ne]], ["===", [Cond.e, Cond.ne]], ["!=", [Cond.ne, Cond.e]], ["!==", [Cond.ne, Cond.e]],
+  ["<", [Cond.l, Cond.ge]], ["<=", [Cond.le, Cond.g]], [">", [Cond.g, Cond.le]], [">=", [Cond.ge, Cond.l]],
+]);
 /** Numeros (doubles) sao todos os padroes de bits abaixo deste limite (acima ficam as tags) */
 const TAG_NUMBER_LIMIT = 0xfff9000000000000n;
 const DYN_ARITH = new Map<string, string>([
@@ -264,6 +275,15 @@ export class FnGen {
   private envSlot = -1;
   /** declaracoes capturadas cuja caixa ja foi criada na entrada do escopo */
   private predeclared = new Set<object>();
+  /** alocacao de registradores: slot da variavel -> registrador que a guarda (o slot na pilha fica sem uso) */
+  private regOf = new Map<number, Register>();
+  /** nomes de variaveis que merecem registrador nesta funcao (ver chooseRegs) */
+  private regNames = new Set<string>();
+  /** registradores livres agora, e os que cada escopo aberto tomou (devolvidos ao fechar o escopo) */
+  private freeRegs: Register[] = [];
+  private scopeRegs: Register[][] = [[]];
+  /** registradores preservados por esta funcao e o slot da pilha que guarda o valor do chamador */
+  private savedRegs: { reg: Register; slot: number }[] = [];
   /** true enquanto gera código do runtime (JS de sistema) */
   private sys: boolean;
 
@@ -312,6 +332,7 @@ export class FnGen {
     this.asm.bind(fn.label);
     const patch = this.prologue();
     const a = this.asm;
+    this.setupRegs(fn);
     // 1) guarda tudo o que chega em registradores (argumentos, ambiente r10 e this r11) em slots do frame
     const names: string[] = [...fn.params];
     if (fn.rest) names.push(fn.rest);
@@ -322,8 +343,8 @@ export class FnGen {
       a.storeRbp(this.slotDisp(arrSlot), ARG_REGS[0]!);
     }
     const slotsOf = names.map((p, i) => {
-      const slot = this.declareLocal(p);
-      if (!fn.arrayEntry) a.storeRbp(this.slotDisp(slot), ARG_REGS[i]!);
+      const slot = this.declareLocal(p, !fn.arrayEntry && i < fn.params.length);
+      if (!fn.arrayEntry) this.storeSlot(slot, ARG_REGS[i]!);
       return slot;
     });
     if (!fn.sys) {
@@ -356,8 +377,91 @@ export class FnGen {
     this.stmts(fn.body);
     this.implicitReturn();
     this.asm.bind(this.retLabel);
+    for (const s of this.savedRegs) this.asm.loadRbp(s.reg, this.slotDisp(s.slot));
     this.asm.leave().ret();
     this.asm.patchImm32(patch, this.frameSize());
+  }
+
+  // ---------- registradores para variaveis ----------
+  /** Escolhe as variaveis da funcao que ficam em registradores e guarda os registradores do chamador no frame. */
+  private setupRegs(fn: FnInfo): void {
+    this.regNames = this.chooseRegs(fn);
+    regStats.functions++;
+    if (this.regNames.size > 0) {
+      regStats.withRegs++;
+      regStats.vars += this.regNames.size;
+    }
+    this.freeRegs = VAR_REGS.slice(0, this.regNames.size);
+    this.savedRegs = this.freeRegs.map((reg) => ({ reg, slot: this.slots++ }));
+    for (const s of this.savedRegs) this.asm.storeRbp(this.slotDisp(s.slot), s.reg);
+  }
+
+  /**
+   * Variaveis (parametros e locais) que ficam em registradores: as de uso mais pesado (cada uso vale 8x por nivel de laco),
+   * ate 7. Ficam de fora as capturadas por closures, funcoes com try/catch (o handler nao restauraria os registradores),
+   * que usam `arguments`, e parametros de funcoes com entrada por array.
+   */
+  private chooseRegs(fn: FnInfo): Set<string> {
+    const none = new Set<string>();
+    if (this.isMain) return none;
+    const analysis = this.c.analysis;
+    const weights = new Map<string, number>();
+    const eligible = new Set<string>();
+    const banned = new Set<string>();
+    let bad = false;
+    const bump = (name: string, depth: number): void => {
+      weights.set(name, (weights.get(name) ?? 0) + 8 ** Math.min(depth, 3));
+    };
+    const walk = (n: unknown, depth: number): void => {
+      if (n === null || typeof n !== "object" || bad) return;
+      if (Array.isArray(n)) return void n.forEach((x) => walk(x, depth));
+      const node = n as Record<string, unknown> & { type?: string };
+      switch (node.type) {
+        case "Function":
+        case "FunctionDecl":
+          return; // outras funcoes sao compiladas a parte; o que elas usam daqui e capturado e nunca vai a registrador
+        case "Try":
+          bad = true;
+          return;
+        case "Identifier":
+          if (node.name === "arguments") bad = true;
+          bump(node.name as string, depth);
+          return;
+        case "VarDecl":
+          for (const d of node.declarations as { name: string; init: unknown }[]) {
+            eligible.add(d.name);
+            if (analysis.isCaptured(d)) banned.add(d.name);
+            bump(d.name, depth);
+            walk(d.init, depth);
+          }
+          return;
+        case "While":
+        case "DoWhile":
+          walk(node.test, depth + 1);
+          walk(node.body, depth + 1);
+          return;
+        case "For":
+          walk(node.init, depth);
+          walk(node.test, depth + 1);
+          walk(node.update, depth + 1);
+          walk(node.body, depth + 1);
+          return;
+        default:
+          for (const v of Object.values(node)) if (typeof v === "object") walk(v, depth);
+      }
+    };
+    if (!fn.arrayEntry) {
+      for (const p of fn.params) {
+        eligible.add(p);
+        if (fn.node && analysis.isParamCaptured(fn.node, p)) banned.add(p);
+      }
+    }
+    walk(fn.body, 0);
+    if (bad) return none;
+    const ranked = [...eligible]
+      .filter((name) => !banned.has(name) && name !== "this" && (weights.get(name) ?? 0) >= 6)
+      .sort((x, y) => (weights.get(y) ?? 0) - (weights.get(x) ?? 0) || (x < y ? -1 : 1));
+    return new Set(ranked.slice(0, VAR_REGS.length));
   }
 
   /** Valor devolvido quando a função termina sem `return`: undefined (dyn) ou 0 (sys). */
@@ -380,9 +484,15 @@ export class FnGen {
     return -8 * (slot + 1);
   }
 
-  private declareLocal(name: string): number {
+  /** `mayReg`: a variavel pode ficar num registrador (se o nome foi escolhido e ainda ha registrador livre) */
+  private declareLocal(name: string, mayReg = false): number {
     const slot = this.slots++;
     this.scopes[this.scopes.length - 1]!.set(name, slot);
+    if (mayReg && this.regNames.has(name) && this.freeRegs.length > 0) {
+      const reg = this.freeRegs.shift()!;
+      this.regOf.set(slot, reg);
+      this.scopeRegs[this.scopeRegs.length - 1]!.push(reg);
+    }
     return slot;
   }
 
@@ -417,11 +527,21 @@ export class FnGen {
 
   /** rax = valor de uma variavel local (lendo a caixa, se capturada) */
   private loadSlot(slot: number, into: Register): void {
+    const reg = this.regOf.get(slot);
+    if (reg !== undefined) {
+      if (reg !== into) this.asm.mov(into, reg);
+      return;
+    }
     this.asm.loadRbp(into, this.slotDisp(slot));
     if (this.boxedSlots.has(slot)) this.asm.loadMem(into, into, 0);
   }
 
   private storeSlot(slot: number, from: Register): void {
+    const reg = this.regOf.get(slot);
+    if (reg !== undefined) {
+      if (reg !== from) this.asm.mov(reg, from);
+      return;
+    }
     if (this.boxedSlots.has(slot)) {
       this.asm.loadRbp(Reg.r10, this.slotDisp(slot));
       this.asm.storeMem(Reg.r10, 0, from);
@@ -511,7 +631,7 @@ export class FnGen {
     } else if (this.predeclared.has(d)) {
       this.store(d.name, from);
     } else {
-      this.asm.storeRbp(this.slotDisp(this.declareLocal(d.name)), from);
+      this.storeSlot(this.declareLocal(d.name, true), from);
     }
   }
 
@@ -589,16 +709,70 @@ export class FnGen {
 
   private withScope(fn: () => void): void {
     this.scopes.push(new Map());
+    this.scopeRegs.push([]);
     fn();
     this.scopes.pop();
+    // os registradores das variaveis do escopo voltam para a lista (na ordem inversa, como uma pilha)
+    for (const reg of this.scopeRegs.pop()!.reverse()) this.freeRegs.unshift(reg);
   }
 
   /** Avalia `test` e salta para `target` se for falso. */
   private branchIfFalse(test: Expr, target: Label): void {
-    if (!this.sys && test.type === "Binary" && REL_FAST.has(test.op)) return this.branchRelIfFalse(test.op, test.left, test.right, target);
+    const a = this.asm;
+    if (test.type === "Unary" && test.op === "!") return this.branchIfTrue(test.argument, target);
+    if (test.type === "Logical" && test.op === "&&") {
+      this.branchIfFalse(test.left, target);
+      return this.branchIfFalse(test.right, target);
+    }
+    if (test.type === "Logical" && test.op === "||") {
+      const ok = a.label();
+      this.branchIfTrue(test.left, ok);
+      this.branchIfFalse(test.right, target);
+      a.bind(ok);
+      return;
+    }
+    if (test.type === "Binary") {
+      if (this.sys && SYS_COMPARE.has(test.op)) {
+        this.operands(test.left, test.right);
+        a.cmp(Reg.rax, Reg.rcx).jcc(SYS_COMPARE.get(test.op)![1], target);
+        return;
+      }
+      if (!this.sys && REL_FAST.has(test.op)) return this.branchRelIfFalse(test.op, test.left, test.right, target);
+    }
     this.expr(test);
     if (!this.sys) this.truthy();
-    this.asm.test(Reg.rax, Reg.rax).jcc(Cond.e, target);
+    a.test(Reg.rax, Reg.rax).jcc(Cond.e, target);
+  }
+
+  /** Avalia `test` e salta para `target` se for verdadeiro. */
+  private branchIfTrue(test: Expr, target: Label): void {
+    const a = this.asm;
+    if (test.type === "Unary" && test.op === "!") return this.branchIfFalse(test.argument, target);
+    if (test.type === "Logical" && test.op === "||") {
+      this.branchIfTrue(test.left, target);
+      return this.branchIfTrue(test.right, target);
+    }
+    if (test.type === "Logical" && test.op === "&&") {
+      const no = a.label();
+      this.branchIfFalse(test.left, no);
+      this.branchIfTrue(test.right, target);
+      a.bind(no);
+      return;
+    }
+    if (this.sys && test.type === "Binary" && SYS_COMPARE.has(test.op)) {
+      this.operands(test.left, test.right);
+      a.cmp(Reg.rax, Reg.rcx).jcc(SYS_COMPARE.get(test.op)![0], target);
+      return;
+    }
+    if (!this.sys && test.type === "Binary" && REL_FAST.has(test.op)) {
+      const no = a.label();
+      this.branchRelIfFalse(test.op, test.left, test.right, no);
+      a.jmp(target).bind(no);
+      return;
+    }
+    this.expr(test);
+    if (!this.sys) this.truthy();
+    a.test(Reg.rax, Reg.rax).jcc(Cond.ne, target);
   }
 
   /** rax (valor) -> rax (0/1 cru, conforme a regra de truthiness do JS) */
@@ -618,16 +792,10 @@ export class FnGen {
   /** `if (a < b)` & cia: com dois numeros compara direto (ucomisd) e salta, sem criar o boolean nem chamar o runtime */
   private branchRelIfFalse(op: string, left: Expr, right: Expr, target: Label): void {
     const a = this.asm;
-    this.expr(left);
-    this.push(Reg.rax);
-    this.expr(right);
-    a.mov(Reg.rdx, Reg.rax);
-    this.pop(Reg.rcx);
+    this.operands(left, right);
     const slow = a.label();
     const done = a.label();
-    a.movImm(Reg.rax, TAG_NUMBER_LIMIT);
-    a.cmp(Reg.rcx, Reg.rax).jcc(Cond.ae, slow);
-    a.cmp(Reg.rdx, Reg.rax).jcc(Cond.ae, slow);
+    this.numGuard(slow, this.isNumLit(left), this.isNumLit(right));
     a.movqToXmm(0, Reg.rcx).movqToXmm(1, Reg.rdx);
     // NaN => CF=1 (ucomisd): "above"/"above-or-equal" dao falso, entao o salto de "falso" e tomado
     if (op === "<") a.ucomisd(1, 0).jcc(Cond.be, target);
@@ -736,13 +904,17 @@ export class FnGen {
       case "While": {
         const labels = this.takeLabels();
         const top = a.label();
+        const test = a.label();
         const end = a.label();
+        // teste no fim do laco (um salto a menos por volta)
+        a.jmp(test);
         a.bind(top);
-        this.branchIfFalse(s.test, end);
-        this.loops.push({ brk: end, cont: top, tries: this.tryStack.length, labels });
+        this.loops.push({ brk: end, cont: test, tries: this.tryStack.length, labels });
         this.withScope(() => this.stmt(s.body));
         this.loops.pop();
-        a.jmp(top).bind(end);
+        a.bind(test);
+        this.branchIfTrue(s.test, top);
+        a.bind(end);
         return;
       }
       case "For": {
@@ -752,9 +924,11 @@ export class FnGen {
           if (s.init) this.stmt(s.init);
           const top = a.label();
           const cont = a.label();
+          const test = a.label();
           const end = a.label();
+          // teste no fim do laco (um salto a menos por volta)
+          if (s.test) a.jmp(test);
           a.bind(top);
-          if (s.test) this.branchIfFalse(s.test, end);
           this.loops.push({ brk: end, cont, tries: this.tryStack.length, labels });
           this.withScope(() => this.stmt(s.body));
           this.loops.pop();
@@ -763,7 +937,10 @@ export class FnGen {
             for (const d of s.init.declarations) if (this.predeclared.has(d)) this.rebox(d.name);
           }
           if (s.update) this.expr(s.update);
-          a.jmp(top).bind(end);
+          a.bind(test);
+          if (s.test) this.branchIfTrue(s.test, top);
+          else a.jmp(top);
+          a.bind(end);
         });
       }
       case "Break": {
@@ -815,6 +992,13 @@ export class FnGen {
     a.mov(Reg.rax, Reg.rsp).storeRbp(this.recDisp(rec, 1), Reg.rax);
     a.storeRbp(this.recDisp(rec, 2), Reg.rbp);
     a.leaMem(Reg.rax, Reg.rbp, this.recDisp(rec, 0)).storeRip(this.rtGlobal("__rt_eh"), Reg.rax);
+    // os registradores de variaveis do chamador: frames abandonados pelo throw nao os restauram, o catch faz isso
+    VAR_REGS.forEach((reg, i) => a.storeRbp(this.slotDisp(rec + 4 + i), reg));
+  }
+
+  /** no catch: devolve os registradores de variaveis como estavam ao entrar no try */
+  private restoreHandlerRegs(rec: number): void {
+    VAR_REGS.forEach((reg, i) => this.asm.loadRbp(reg, this.slotDisp(rec + 4 + i)));
   }
 
   /** tira o handler do topo (so usa rcx, para preservar o valor de retorno em rax) */
@@ -855,7 +1039,7 @@ export class FnGen {
   private tryCatch(s: Extract<Stmt, { type: "Try" }>, body: () => void): void {
     const a = this.asm;
     const rec = this.slots;
-    this.slots += 4;
+    this.slots += TRY_SLOTS;
     const catchL = a.label();
     const endL = a.label();
     this.pushHandler(rec, catchL);
@@ -865,6 +1049,7 @@ export class FnGen {
     this.popHandler(rec);
     a.jmp(endL);
     a.bind(catchL); // o throw ja tirou o handler e restaurou rsp/rbp
+    this.restoreHandlerRegs(rec);
     this.withScope(() => {
       if (s.param) {
         if (this.c.analysis.isCaptured(s)) {
@@ -884,7 +1069,7 @@ export class FnGen {
   private tryFinally(body: () => void, fin: Stmt[]): void {
     const a = this.asm;
     const rec = this.slots;
-    this.slots += 4;
+    this.slots += TRY_SLOTS;
     const catchL = a.label();
     const endL = a.label();
     this.pushHandler(rec, catchL);
@@ -895,6 +1080,7 @@ export class FnGen {
     this.emitFinally(fin);
     a.jmp(endL);
     a.bind(catchL); // excecao: roda o finally e relanca
+    this.restoreHandlerRegs(rec);
     const tmp = this.slots++;
     a.loadRip(Reg.rax, this.rtGlobal("__rt_exc")).storeRbp(this.slotDisp(tmp), Reg.rax);
     this.emitFinally(fin);
@@ -992,6 +1178,20 @@ export class FnGen {
           return this.call({ type: "Identifier", name: "__gset" }, [{ type: "StringLiteral", value: gname }, val]);
         }
         const name = e.target.name;
+        if (e.op !== "=" && this.isSimple(e.value)) {
+          // x += simples: sem passar o valor por rax
+          if (this.sys) {
+            this.loadSimple(e.value, Reg.rcx);
+            this.load(name);
+            this.sysArith(e.op.slice(0, -1));
+          } else {
+            this.loadSimple(e.value, Reg.rdx);
+            this.load(name, Reg.rcx);
+            this.dynArith(e.op.slice(0, -1), false, this.isNumLit(e.value));
+          }
+          this.store(name);
+          return;
+        }
         this.expr(e.value);
         if (e.op !== "=") {
           if (this.sys) {
@@ -1033,8 +1233,12 @@ export class FnGen {
         a.movImm(Reg.rcx, 2).movImm(Reg.rdx, e.properties.length);
         this.callRt("newobj");
         a.storeRbp(this.slotDisp(tmp), Reg.rax);
+        // chaves constantes, distintas e que nao parecem indices: o objeto novo so recebe acrescimos (sem procurar duplicatas)
+        let fresh = true;
+        const seenKeys = new Set<string>();
         for (const prop of e.properties) {
           if (prop.kind === "spread") {
+            fresh = false;
             this.expr(prop.value);
             a.mov(Reg.rdx, Reg.rax).loadRbp(Reg.rcx, this.slotDisp(tmp));
             this.callRt("assign");
@@ -1050,17 +1254,20 @@ export class FnGen {
           else this.expr(prop.value);
           a.mov(Reg.r8, Reg.rax);
           if (prop.computed) {
+            fresh = false;
             a.loadRbp(Reg.rdx, this.slotDisp(keySlot));
           } else {
             this.stringValue(prop.key);
             a.mov(Reg.rdx, Reg.rax);
+            if (seenKeys.has(prop.key) || /^[0-9]+$/.test(prop.key) || prop.kind) fresh = false;
+            seenKeys.add(prop.key);
           }
           a.loadRbp(Reg.rcx, this.slotDisp(tmp));
           if (prop.kind) {
             a.movImm(Reg.r9, f64bits(prop.kind === "set" ? 1 : 0));
             this.callRt("defacc");
           } else {
-            this.callRt(prop.computed ? "osetk" : "oset");
+            this.callRt(prop.computed ? "osetk" : fresh ? "oapp" : "oset");
           }
         }
         a.loadRbp(Reg.rax, this.slotDisp(tmp));
@@ -1147,25 +1354,26 @@ export class FnGen {
     const tail = a.label();
     a.movImm(Reg.rax, TAG_NUMBER_LIMIT);
     a.cmp(Reg.rcx, Reg.rax).jcc(Cond.ae, slow);
-    // numero: sem chamadas ao runtime
-    this.push(Reg.rcx);
+    // numero: sem chamadas ao runtime (rcx guarda o valor antigo)
     a.movqToXmm(0, Reg.rcx).movImm(Reg.rax, f64bits(1)).movqToXmm(1, Reg.rax);
     if (e.op === "++") a.addsd(0, 1);
     else a.subsd(0, 1);
-    a.movqFromXmm(Reg.rax, 0).jmp(tail);
-    this.depth--;
+    a.movqFromXmm(Reg.rax, 0);
+    this.store(name);
+    if (!e.prefix) a.mov(Reg.rax, Reg.rcx);
+    a.jmp(tail);
     a.bind(slow);
     this.callRt("tonum");
     this.push(Reg.rax);
     a.mov(Reg.rcx, Reg.rax).movImm(Reg.rdx, f64bits(e.op === "++" ? 1 : -1));
     this.callRt("add");
-    a.bind(tail);
     this.store(name);
     if (e.prefix) {
       this.pop(Reg.rcx); // descarta o valor antigo; o resultado é o novo
     } else {
       this.pop(Reg.rax);
     }
+    a.bind(tail);
   }
 
   private member(e: Extract<Expr, { type: "Member" }>): void {
@@ -1189,15 +1397,143 @@ export class FnGen {
     if (prop === "length") {
       this.expr(e.object);
       a.mov(Reg.rcx, Reg.rax);
-      return this.callRt("len");
+      return this.inlineLen();
     }
-    // o.nome
+    // o.nome (com cache inline)
     this.expr(e.object);
-    this.push(Reg.rax);
-    this.stringValue(prop);
-    a.mov(Reg.rdx, Reg.rax);
-    this.pop(Reg.rcx);
-    this.callRt("get");
+    a.mov(Reg.rcx, Reg.rax);
+    this.icGet(prop);
+  }
+
+  /** rcx = valor -> rax = `.length` (arrays e textos inline; o resto vai ao runtime) */
+  private inlineLen(): void {
+    const a = this.asm;
+    const slow = a.label();
+    const done = a.label();
+    const str = a.label();
+    const count = a.label();
+    a.mov(Reg.rax, Reg.rcx).shr(Reg.rax, 48);
+    a.cmpImm(Reg.rax, 0xfffc).jcc(Cond.e, str);
+    a.cmpImm(Reg.rax, 0xfffd).jcc(Cond.ne, slow);
+    a.mov(Reg.r9, Reg.rcx).shl(Reg.r9, 16).shr(Reg.r9, 16);
+    a.loadMem(Reg.r10, Reg.r9, 0).cmpImm(Reg.r10, 1).jcc(Cond.ne, slow);
+    a.loadMem(Reg.rax, Reg.r9, 8).jmp(count);
+    a.bind(str);
+    a.mov(Reg.r9, Reg.rcx).shl(Reg.r9, 16).shr(Reg.r9, 16);
+    a.loadMem(Reg.rax, Reg.r9, 0);
+    a.bind(count);
+    a.cvtsi2sd(0, Reg.rax).movqFromXmm(Reg.rax, 0).jmp(done);
+    a.bind(slow);
+    this.callRt("len");
+    a.bind(done);
+  }
+
+  /** o valor string de `text` (ponteiro com tag) em `into`, sem tocar em outros registradores alem de r11 */
+  private icKey(text: string, into: Register): void {
+    this.asm.leaRip(into, this.sym.data(this.c.valueStringName(text)));
+    this.asm.movImm(Reg.r11, TAG_STRING).or(into, Reg.r11);
+  }
+
+  /**
+   * Guarda dos caches inline de `o.nome`: rcx = valor. Salta para `slow` a menos que seja um objeto comum cuja propriedade
+   * de indice `[ic]` tenha exatamente a chave `key`; nesse caso rax = endereco do par [chave][valor].
+   * Destroi rax, r9, r10 e r11 (preserva rcx, rdx e r8).
+   */
+  private icGuard(slow: Label, key: string, ic: number): void {
+    const a = this.asm;
+    a.mov(Reg.rax, Reg.rcx).shr(Reg.rax, 48).cmpImm(Reg.rax, 0xfffd).jcc(Cond.ne, slow);
+    a.mov(Reg.r9, Reg.rcx).shl(Reg.r9, 16).shr(Reg.r9, 16);
+    a.loadMem(Reg.r10, Reg.r9, 0).cmpImm(Reg.r10, 2).jcc(Cond.ne, slow);
+    a.loadRip(Reg.r10, this.sym.bss() + ic).loadMem(Reg.rax, Reg.r9, 8).cmp(Reg.r10, Reg.rax).jcc(Cond.ae, slow);
+    a.shl(Reg.r10, 4).loadMem(Reg.rax, Reg.r9, 24).add(Reg.rax, Reg.r10);
+    a.loadMem(Reg.r10, Reg.rax, 0).shl(Reg.r10, 16).shr(Reg.r10, 16);
+    a.leaRip(Reg.r9, this.sym.data(this.c.valueStringName(key))).cmp(Reg.r10, Reg.r9).jcc(Cond.ne, slow);
+  }
+
+  /** rcx = objeto -> rax = o.key; propriedade propria comum (nem getter nem undefined) le direto da memoria */
+  private icGet(key: string): void {
+    const a = this.asm;
+    const ic = this.c.newIc();
+    const slow = a.label();
+    const done = a.label();
+    this.icGuard(slow, key, ic);
+    a.loadMem(Reg.rax, Reg.rax, 8);
+    a.mov(Reg.r10, Reg.rax).shr(Reg.r10, 48).cmpImm(Reg.r10, 0xffff).jcc(Cond.e, slow);
+    a.cmpImm(Reg.r10, 0xfffa).jcc(Cond.ne, done);
+    a.bind(slow);
+    this.icKey(key, Reg.rdx);
+    a.leaRip(Reg.r8, this.sym.bss() + ic);
+    this.callRt("getic");
+    a.bind(done);
+  }
+
+  /**
+   * rcx = objeto -> rax = o.key para a chamada de metodo `o.key(...)`. Dois caches por ponto de chamada: [A] propriedade propria
+   * (como `icGet`) e [B] metodo do prototipo direto do objeto (o caso das classes): vale se o objeto nao tem nenhuma chave propria
+   * com o mesmo ponteiro ou tamanho que `key` (conservador) e o prototipo tem `key` no indice guardado.
+   */
+  private icMethod(key: string): void {
+    const a = this.asm;
+    const icA = this.c.newIc();
+    const icB = this.c.newIc();
+    const slow = a.label();
+    const done = a.label();
+    const viaProto = a.label();
+    const ownLoop = a.label();
+    const protoStep = a.label();
+    // objeto comum?
+    a.mov(Reg.rax, Reg.rcx).shr(Reg.rax, 48).cmpImm(Reg.rax, 0xfffd).jcc(Cond.ne, slow);
+    a.mov(Reg.r9, Reg.rcx).shl(Reg.r9, 16).shr(Reg.r9, 16);
+    a.loadMem(Reg.r10, Reg.r9, 0).cmpImm(Reg.r10, 2).jcc(Cond.ne, slow);
+    // [A] propriedade propria
+    a.loadRip(Reg.r10, this.sym.bss() + icA).loadMem(Reg.rax, Reg.r9, 8).cmp(Reg.r10, Reg.rax).jcc(Cond.ae, viaProto);
+    a.shl(Reg.r10, 4).loadMem(Reg.rax, Reg.r9, 24).add(Reg.rax, Reg.r10);
+    a.loadMem(Reg.r10, Reg.rax, 0).shl(Reg.r10, 16).shr(Reg.r10, 16);
+    a.leaRip(Reg.r8, this.sym.data(this.c.valueStringName(key))).cmp(Reg.r10, Reg.r8).jcc(Cond.ne, viaProto);
+    a.loadMem(Reg.rax, Reg.rax, 8);
+    a.mov(Reg.r10, Reg.rax).shr(Reg.r10, 48).cmpImm(Reg.r10, 0xffff).jcc(Cond.e, slow);
+    a.cmpImm(Reg.r10, 0xfffa).jcc(Cond.ne, done);
+    a.jmp(slow);
+    // [B] o objeto nao pode ter a chave como propria
+    a.bind(viaProto);
+    a.leaRip(Reg.r8, this.sym.data(this.c.valueStringName(key))).loadMem(Reg.rdx, Reg.r8, 0);
+    a.loadMem(Reg.r10, Reg.r9, 8).loadMem(Reg.r11, Reg.r9, 24);
+    a.bind(ownLoop);
+    a.test(Reg.r10, Reg.r10).jcc(Cond.e, protoStep);
+    a.loadMem(Reg.rax, Reg.r11, 0).shl(Reg.rax, 16).shr(Reg.rax, 16);
+    a.cmp(Reg.rax, Reg.r8).jcc(Cond.e, slow);
+    a.loadMem(Reg.rax, Reg.rax, 0).cmp(Reg.rax, Reg.rdx).jcc(Cond.e, slow);
+    a.addImm(Reg.r11, 16).addImm(Reg.r10, -1).jmp(ownLoop);
+    a.bind(protoStep);
+    a.loadMem(Reg.r9, Reg.r9, 32).shl(Reg.r9, 16).shr(Reg.r9, 16).test(Reg.r9, Reg.r9).jcc(Cond.e, slow);
+    a.loadMem(Reg.r10, Reg.r9, 0).cmpImm(Reg.r10, 2).jcc(Cond.ne, slow);
+    a.loadRip(Reg.r10, this.sym.bss() + icB).loadMem(Reg.rax, Reg.r9, 8).cmp(Reg.r10, Reg.rax).jcc(Cond.ae, slow);
+    a.shl(Reg.r10, 4).loadMem(Reg.rax, Reg.r9, 24).add(Reg.rax, Reg.r10);
+    a.loadMem(Reg.r10, Reg.rax, 0).shl(Reg.r10, 16).shr(Reg.r10, 16).cmp(Reg.r10, Reg.r8).jcc(Cond.ne, slow);
+    a.loadMem(Reg.rax, Reg.rax, 8);
+    a.mov(Reg.r10, Reg.rax).shr(Reg.r10, 48).cmpImm(Reg.r10, 0xffff).jcc(Cond.e, slow);
+    a.cmpImm(Reg.r10, 0xfffa).jcc(Cond.ne, done);
+    a.bind(slow);
+    this.icKey(key, Reg.rdx);
+    a.leaRip(Reg.r8, this.sym.bss() + icA).leaRip(Reg.r9, this.sym.bss() + icB);
+    this.callRt("getmic");
+    a.bind(done);
+  }
+
+  /** rcx = objeto, r8 = valor -> rax = valor; escreve direto numa propriedade propria que ja existe (e nao e setter) */
+  private icSet(key: string): void {
+    const a = this.asm;
+    const ic = this.c.newIc();
+    const slow = a.label();
+    const done = a.label();
+    this.icGuard(slow, key, ic);
+    a.loadMem(Reg.r10, Reg.rax, 8).shr(Reg.r10, 48).cmpImm(Reg.r10, 0xffff).jcc(Cond.e, slow);
+    a.storeMem(Reg.rax, 8, Reg.r8).mov(Reg.rax, Reg.r8).jmp(done);
+    a.bind(slow);
+    this.icKey(key, Reg.rdx);
+    a.leaRip(Reg.r9, this.sym.bss() + ic);
+    this.callRt("setic");
+    a.bind(done);
   }
 
   // ---------- DOM (página nativa) ----------
@@ -1381,9 +1717,8 @@ export class FnGen {
       // funcao guardada numa propriedade: this = obj
       return this.invoke(
         () => {
-          this.stringValue(method);
-          a.mov(Reg.rdx, Reg.rax).loadRbp(Reg.rcx, this.slotDisp(o));
-          this.callRt("get");
+          a.loadRbp(Reg.rcx, this.slotDisp(o));
+          this.icMethod(method);
         },
         () => a.loadRbp(Reg.rax, this.slotDisp(o)),
         args,
@@ -1542,6 +1877,25 @@ export class FnGen {
   private assignGeneric(target: Extract<Expr, { type: "Member" }>, op: string, value: Expr): void {
     const a = this.asm;
     const o = this.slots++;
+    if (!target.computed && target.property.type === "Identifier" && target.property.name !== "length") {
+      // o.nome = v, o.nome += v: caches inline
+      const prop = target.property.name;
+      this.expr(target.object);
+      a.storeRbp(this.slotDisp(o), Reg.rax);
+      if (op === "=") {
+        this.expr(value);
+      } else {
+        a.loadRbp(Reg.rcx, this.slotDisp(o));
+        this.icGet(prop);
+        this.push(Reg.rax);
+        this.expr(value);
+        a.mov(Reg.rdx, Reg.rax);
+        this.pop(Reg.rcx);
+        this.dynArith(op.slice(0, -1));
+      }
+      a.mov(Reg.r8, Reg.rax).loadRbp(Reg.rcx, this.slotDisp(o));
+      return this.icSet(prop);
+    }
     const k = this.slots++;
     this.expr(target.object);
     a.storeRbp(this.slotDisp(o), Reg.rax);
@@ -1596,8 +1950,42 @@ export class FnGen {
     const a = this.asm;
     const slow = a.label();
     const done = a.label();
-    this.arrayIndexGuard(slow, true);
-    a.loadMem(Reg.r10, Reg.r9, 24).shl(Reg.rax, 3).add(Reg.rax, Reg.r10).storeMem(Reg.rax, 0, Reg.r8);
+    const typed = a.label();
+    const raw = a.label();
+    const f32 = a.label();
+    const store = a.label();
+    this.arrayIndexGuard(slow, false);
+    // rax = endereco do elemento, r10 = codigo do tipo (0 = array comum)
+    a.loadMem(Reg.r10, Reg.r9, 40).loadMem(Reg.r9, Reg.r9, 24).shl(Reg.rax, 3).add(Reg.rax, Reg.r9);
+    a.test(Reg.r10, Reg.r10).jcc(Cond.ne, typed);
+    a.bind(raw);
+    a.storeMem(Reg.rax, 0, Reg.r8).mov(Reg.rax, Reg.r8).jmp(done);
+    // array tipado com um numero: Float64 grava direto, Float32 arredonda, inteiros truncam e ajustam a largura
+    a.bind(typed);
+    a.movImm(Reg.r9, TAG_NUMBER_LIMIT).cmp(Reg.r8, Reg.r9).jcc(Cond.ae, slow);
+    a.cmpImm(Reg.r10, 9).jcc(Cond.e, raw);
+    a.cmpImm(Reg.r10, 8).jcc(Cond.e, f32);
+    a.cmpImm(Reg.r10, 3).jcc(Cond.e, slow);
+    a.movqToXmm(1, Reg.r8).cvttsd2si(Reg.r11, 1);
+    a.movsxd(Reg.r9, Reg.r11).cmp(Reg.r9, Reg.r11).jcc(Cond.ne, slow); // fora do intervalo de 32 bits: o runtime cuida
+    const wrap = (tt: number, shift: number, signed: boolean): void => {
+      const next = a.label();
+      a.cmpImm(Reg.r10, tt).jcc(Cond.ne, next);
+      a.shl(Reg.r11, shift);
+      if (signed) a.sar(Reg.r11, shift);
+      else a.shr(Reg.r11, shift);
+      a.jmp(store);
+      a.bind(next);
+    };
+    wrap(1, 56, true);
+    wrap(2, 56, false);
+    wrap(4, 48, true);
+    wrap(5, 48, false);
+    wrap(7, 32, false);
+    a.bind(store); // Int32 (6) ja esta certo; os outros chegam aqui ajustados
+    a.cvtsi2sd(1, Reg.r11).movqFromXmm(Reg.r11, 1).storeMem(Reg.rax, 0, Reg.r11).mov(Reg.rax, Reg.r8).jmp(done);
+    a.bind(f32);
+    a.movqToXmm(1, Reg.r8).cvtsd2ss(1, 1).cvtss2sd(1, 1).movqFromXmm(Reg.r11, 1).storeMem(Reg.rax, 0, Reg.r11);
     a.mov(Reg.rax, Reg.r8).jmp(done);
     a.bind(slow);
     this.callRt("set");
@@ -1611,6 +1999,22 @@ export class FnGen {
     const o = this.slots++;
     const k = this.slots++;
     const old = this.slots++;
+    if (!m.computed && m.property.type === "Identifier" && m.property.name !== "length") {
+      const prop = m.property.name;
+      this.expr(m.object);
+      a.storeRbp(this.slotDisp(o), Reg.rax);
+      a.mov(Reg.rcx, Reg.rax);
+      this.icGet(prop);
+      a.mov(Reg.rcx, Reg.rax);
+      this.callRt("tonum");
+      a.storeRbp(this.slotDisp(old), Reg.rax);
+      a.mov(Reg.rcx, Reg.rax).movImm(Reg.rdx, f64bits(e.op === "++" ? 1 : -1));
+      this.inlineArith("+", "add");
+      a.mov(Reg.r8, Reg.rax).loadRbp(Reg.rcx, this.slotDisp(o));
+      this.icSet(prop);
+      if (!e.prefix) a.loadRbp(Reg.rax, this.slotDisp(old));
+      return;
+    }
     this.expr(m.object);
     a.storeRbp(this.slotDisp(o), Reg.rax);
     this.memberKey(m);
@@ -1628,63 +2032,157 @@ export class FnGen {
   }
 
   private binary(op: string, left: Expr, right: Expr): void {
-    this.expr(left);
-    this.push(Reg.rax);
-    this.expr(right);
-    if (this.sys) {
-      this.asm.mov(Reg.rcx, Reg.rax);
-      this.pop(Reg.rax);
-      this.sysArith(op);
-    } else {
-      this.asm.mov(Reg.rdx, Reg.rax);
-      this.pop(Reg.rcx);
-      this.dynArith(op);
+    this.operands(left, right);
+    if (this.sys) this.sysArith(op);
+    else this.dynArith(op, this.isNumLit(left), this.isNumLit(right));
+  }
+
+  // ---------- operandos simples ----------
+  /** literal numerico do JS dinamico: sabidamente um numero (dispensa a checagem de tag) */
+  private isNumLit(e: Expr): boolean {
+    return !this.sys && e.type === "NumberLiteral";
+  }
+
+  /** expressao que se carrega em qualquer registrador sem efeito colateral e sem tocar em outro registrador */
+  private isSimple(e: Expr): boolean {
+    switch (e.type) {
+      case "NumberLiteral":
+        return !this.sys || /^(0[xX][0-9a-fA-F]+|[0-9]+)$/.test(e.raw);
+      case "BooleanLiteral":
+      case "NullLiteral":
+      case "UndefinedLiteral":
+        return true;
+      case "Identifier":
+        return this.isDeclared(e.name);
+      default:
+        return false;
     }
   }
 
-  /** dyn: rcx = esquerda, rdx = direita -> rax = resultado */
-  private dynArith(op: string): void {
+  private loadSimple(e: Expr, into: Register): void {
+    const a = this.asm;
+    switch (e.type) {
+      case "NumberLiteral":
+        a.movImm(into, this.sys ? BigInt(e.raw) : f64bits(e.value));
+        return;
+      case "BooleanLiteral":
+        a.movImm(into, this.sys ? (e.value ? 1 : 0) : TAG_BOOL | (e.value ? 1n : 0n));
+        return;
+      case "NullLiteral":
+        if (this.sys) a.zero(into);
+        else a.movImm(into, TAG_NULL);
+        return;
+      case "UndefinedLiteral":
+        if (this.sys) a.zero(into);
+        else a.movImm(into, TAG_UNDEFINED);
+        return;
+      case "Identifier":
+        this.load(e.name, into);
+        return;
+      default:
+        throw new Error("interno: operando nao simples");
+    }
+  }
+
+  /** o nome e uma variavel local comum (sem caixa) que nenhuma chamada consegue alterar */
+  private isPlainLocal(name: string): boolean {
+    const slot = this.findLocal(name);
+    return slot !== undefined && !this.boxedSlots.has(slot);
+  }
+
+  /** `e` contem alguma atribuicao ou ++/-- ao identificador `name` (fora de funcoes aninhadas, que nao enxergam locais sem caixa)? */
+  private assignsTo(e: unknown, name: string): boolean {
+    if (e === null || typeof e !== "object") return false;
+    if (Array.isArray(e)) return e.some((x) => this.assignsTo(x, name));
+    const n = e as { type?: string; target?: { type?: string; name?: string }; argument?: { type?: string; name?: string } };
+    if (n.type === "Function") return false;
+    if (n.type === "Assign" && n.target?.type === "Identifier" && n.target.name === name) return true;
+    if (n.type === "Update" && n.argument?.type === "Identifier" && n.argument.name === name) return true;
+    return Object.values(n).some((v) => typeof v === "object" && this.assignsTo(v, name));
+  }
+
+  /**
+   * Avalia os dois operandos de um operador binario deixando a esquerda em (sys: rax, dyn: rcx) e a direita em (sys: rcx,
+   * dyn: rdx), sem a pilha quando um dos lados e simples. A ordem de avaliacao do JS e mantida.
+   */
+  private operands(left: Expr, right: Expr): void {
+    const a = this.asm;
+    const lr = this.sys ? Reg.rax : Reg.rcx;
+    const rr = this.sys ? Reg.rcx : Reg.rdx;
+    if (this.isSimple(right)) {
+      if (this.isSimple(left)) {
+        this.loadSimple(left, lr);
+      } else {
+        this.expr(left);
+        if (lr !== Reg.rax) a.mov(lr, Reg.rax);
+      }
+      this.loadSimple(right, rr);
+      return;
+    }
+    const stableLeft = left.type === "NumberLiteral" || (left.type === "Identifier" && this.isSimple(left) && this.isPlainLocal(left.name) && !this.assignsTo(right, left.name));
+    if (stableLeft && this.isSimple(left)) {
+      this.expr(right);
+      a.mov(rr, Reg.rax);
+      this.loadSimple(left, lr);
+      return;
+    }
+    this.expr(left);
+    this.push(Reg.rax);
+    this.expr(right);
+    a.mov(rr, Reg.rax);
+    this.pop(lr);
+  }
+
+  /** dyn: rcx = esquerda, rdx = direita -> rax = resultado (`kl`/`kr`: o lado e sabidamente um numero) */
+  private dynArith(op: string, kl = false, kr = false): void {
     const fn = DYN_ARITH.get(op);
     if (fn) {
-      if (INLINE_ARITH.has(op)) return this.inlineArith(op, fn);
-      if (op === "%") return this.inlineMod(fn);
-      if (INLINE_BITWISE.has(op)) return this.inlineBitwise(op, fn);
+      if (INLINE_ARITH.has(op)) return this.inlineArith(op, fn, kl, kr);
+      if (op === "%") return this.inlineMod(fn, kl, kr);
+      if (INLINE_BITWISE.has(op)) return this.inlineBitwise(op, fn, kl, kr);
       return this.callRt(fn);
     }
     const cmp = DYN_COMPARE.get(op);
     if (!cmp) this.unsupported(`Operador '${op}'`);
-    this.inlineCompare(op, cmp.fn);
+    this.inlineCompare(op, cmp.fn, kl, kr);
     if (cmp.invert) this.asm.test(Reg.rax, Reg.rax).setRax(Cond.e);
     this.boxBool();
   }
 
+  /** salta para `slow` se um dos operandos (rcx, rdx) nao for numero; deixa o limite das tags em rax */
+  private numGuard(slow: Label, kl: boolean, kr: boolean): void {
+    if (kl && kr) return;
+    const a = this.asm;
+    a.movImm(Reg.rax, TAG_NUMBER_LIMIT);
+    if (!kl) a.cmp(Reg.rcx, Reg.rax).jcc(Cond.ae, slow);
+    if (!kr) a.cmp(Reg.rdx, Reg.rax).jcc(Cond.ae, slow);
+  }
+
   /** rcx = esq, rdx = dir: dois numeros fazem a conta inline (SSE2); qualquer outra coisa chama o runtime */
-  private inlineArith(op: string, fn: string): void {
+  private inlineArith(op: string, fn: string, kl = false, kr = false): void {
     const a = this.asm;
     const slow = a.label();
     const done = a.label();
-    a.movImm(Reg.rax, TAG_NUMBER_LIMIT);
-    a.cmp(Reg.rcx, Reg.rax).jcc(Cond.ae, slow);
-    a.cmp(Reg.rdx, Reg.rax).jcc(Cond.ae, slow);
+    this.numGuard(slow, kl, kr);
     a.movqToXmm(0, Reg.rcx).movqToXmm(1, Reg.rdx);
     if (op === "+") a.addsd(0, 1);
     else if (op === "-") a.subsd(0, 1);
     else if (op === "*") a.mulsd(0, 1);
     else a.divsd(0, 1);
-    a.movqFromXmm(Reg.rax, 0).jmp(done);
+    a.movqFromXmm(Reg.rax, 0);
+    if (kl && kr) return;
+    a.jmp(done);
     a.bind(slow);
     this.callRt(fn);
     a.bind(done);
   }
 
   /** `a % b` com a >= 0 e b > 0 inteiros (o caso comum: indices, contadores): idiv; o resto vai ao runtime */
-  private inlineMod(fn: string): void {
+  private inlineMod(fn: string, kl = false, kr = false): void {
     const a = this.asm;
     const slow = a.label();
     const done = a.label();
-    a.movImm(Reg.rax, TAG_NUMBER_LIMIT);
-    a.cmp(Reg.rcx, Reg.rax).jcc(Cond.ae, slow);
-    a.cmp(Reg.rdx, Reg.rax).jcc(Cond.ae, slow);
+    this.numGuard(slow, kl, kr);
     // bit de sinal ligado (negativos e -0): resultado com sinal, deixa para o runtime
     a.cmpImm(Reg.rcx, 0).jcc(Cond.l, slow);
     a.movqToXmm(0, Reg.rcx).movqToXmm(1, Reg.rdx);
@@ -1701,14 +2199,12 @@ export class FnGen {
   }
 
   /** & | ^ << >> >>> entre dois numeros: converte para inteiro (truncando), opera e volta para double */
-  private inlineBitwise(op: string, fn: string): void {
+  private inlineBitwise(op: string, fn: string, kl = false, kr = false): void {
     const a = this.asm;
     const slow = a.label();
     const done = a.label();
     const sx = () => a.shl(Reg.rax, 32).sar(Reg.rax, 32);
-    a.movImm(Reg.rax, TAG_NUMBER_LIMIT);
-    a.cmp(Reg.rcx, Reg.rax).jcc(Cond.ae, slow);
-    a.cmp(Reg.rdx, Reg.rax).jcc(Cond.ae, slow);
+    this.numGuard(slow, kl, kr);
     a.movqToXmm(0, Reg.rcx).movqToXmm(1, Reg.rdx);
     a.cvttsd2si(Reg.rax, 0).cvttsd2si(Reg.r8, 1);
     if (op === "&") a.and(Reg.rax, Reg.r8), sx();
@@ -1727,14 +2223,12 @@ export class FnGen {
   }
 
   /** rcx = esq, rdx = dir -> rax = 0/1 cru (antes da inversao/boxing feitos por quem chama) */
-  private inlineCompare(op: string, fn: string): void {
+  private inlineCompare(op: string, fn: string, kl = false, kr = false): void {
     const a = this.asm;
     if (!REL_FAST.has(op) && op !== "===" && op !== "!==" && op !== "==" && op !== "!=") return this.callRt(fn);
     const slow = a.label();
     const done = a.label();
-    a.movImm(Reg.rax, TAG_NUMBER_LIMIT);
-    a.cmp(Reg.rcx, Reg.rax).jcc(Cond.ae, slow);
-    a.cmp(Reg.rdx, Reg.rax).jcc(Cond.ae, slow);
+    this.numGuard(slow, kl, kr);
     a.movqToXmm(0, Reg.rcx).movqToXmm(1, Reg.rdx);
     if (op === "<") a.ucomisd(1, 0).setRax(Cond.a);
     else if (op === "<=") a.ucomisd(1, 0).setRax(Cond.ae);
@@ -1896,6 +2390,9 @@ export class FnGen {
         if (method === "min" || method === "max") return this.minMax(method, args);
         const entry = MATH_FUNCTIONS.get(method);
         if (!entry) this.unsupported(`Math.${method}`);
+        if (args.length === 1 && args[0]!.type !== "Spread" && ["floor", "ceil", "trunc", "sqrt", "abs"].includes(method)) {
+          return this.inlineMath1(method, entry[0], args[0]!);
+        }
         return this.callRtWithArgs(entry[0], args, entry[1]);
       }
 
@@ -1955,6 +2452,30 @@ export class FnGen {
     throw new CompileError(`Função não declarada: ${callee.name}`);
   }
 
+  /** Math.floor/ceil/trunc/sqrt/abs de um numero direto no SSE; outro tipo de valor vai ao runtime (`fn`) */
+  private inlineMath1(method: string, fn: string, arg: Expr): void {
+    const a = this.asm;
+    this.expr(arg);
+    a.mov(Reg.rcx, Reg.rax);
+    const known = this.isNumLit(arg);
+    const slow = a.label();
+    const done = a.label();
+    if (!known) a.movImm(Reg.rax, TAG_NUMBER_LIMIT).cmp(Reg.rcx, Reg.rax).jcc(Cond.ae, slow);
+    if (method === "abs") {
+      a.mov(Reg.rax, Reg.rcx).shl(Reg.rax, 1).shr(Reg.rax, 1);
+    } else {
+      a.movqToXmm(0, Reg.rcx);
+      if (method === "sqrt") a.sqrtsd(0, 0);
+      else a.roundsd(0, 0, method === "floor" ? 9 : method === "ceil" ? 10 : 11);
+      a.movqFromXmm(Reg.rax, 0);
+    }
+    if (known) return;
+    a.jmp(done);
+    a.bind(slow);
+    this.callRt(fn);
+    a.bind(done);
+  }
+
   private minMax(kind: "min" | "max", args: Expr[]): void {
     const a = this.asm;
     if (args.length === 0) return this.constant(f64bits(kind === "min" ? Infinity : -Infinity));
@@ -2008,6 +2529,13 @@ export class FnGen {
       a.loadMem(Reg.rcx, Reg.rax, 24).loadMem(Reg.rbp, Reg.rax, 16).loadMem(Reg.rsp, Reg.rax, 8).jmpReg(Reg.rcx);
       return;
     }
+    if (name === "saveregs") {
+      // saveregs(): poe os registradores de variaveis na pilha (o coletor varre a pilha) e fica la ate a funcao retornar
+      this.argc(name, args, 0);
+      for (const reg of VAR_REGS) this.push(reg);
+      this.push(Reg.rax); // completa 8 palavras: o alinhamento da pilha nao muda
+      return;
+    }
     if (name === "getsp" || name === "getbp") {
       this.argc(name, args, 0);
       a.mov(Reg.rax, name === "getsp" ? Reg.rsp : Reg.rbp);
@@ -2038,10 +2566,13 @@ export class FnGen {
       a.mov(Reg.rdx, Reg.rax);
       this.pop(Reg.rcx);
       const resume = a.label();
+      // os registradores de variaveis pertencem a pilha que sai: ficam nela e voltam quando ela for retomada
+      for (const reg of VAR_REGS) a.push(reg);
       a.leaLabel(Reg.rax, resume).push(Reg.rax).push(Reg.rbp);
       a.storeMem(Reg.rcx, 0, Reg.rsp).loadMem(Reg.rsp, Reg.rdx, 0);
       a.pop(Reg.rbp).ret();
       a.bind(resume);
+      for (const reg of [...VAR_REGS].reverse()) a.pop(reg);
       a.zero(Reg.rax);
       return;
     }
@@ -2151,7 +2682,7 @@ export class FnGen {
     // impp(ponteiro, ...): o primeiro argumento e o ENDERECO da funcao (ex.: o que wglGetProcAddress devolve)
     const byPointer = kind === "impp";
     if (!nameArg || (!byPointer && nameArg.type !== "StringLiteral")) {
-      throw new CompileError(`${kind}: o primeiro argumento deve ser o nome da fun��o (texto literal)`);
+      throw new CompileError(`${kind}: o primeiro argumento deve ser o nome da fun��o (texto literal)`);
     }
     let pointerSlot = -1;
     if (byPointer) {

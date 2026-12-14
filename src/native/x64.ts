@@ -337,6 +337,17 @@ export class X64Assembler {
   subsd(dst: number, src: number): this { return this.sse(0xf2, 0x5c, dst, src); }
   mulsd(dst: number, src: number): this { return this.sse(0xf2, 0x59, dst, src); }
   divsd(dst: number, src: number): this { return this.sse(0xf2, 0x5e, dst, src); }
+  sqrtsd(dst: number, src: number): this { return this.sse(0xf2, 0x51, dst, src); }
+  /** double -> float32 e float32 -> double (arredondamento para o mais proximo, como Math.fround) */
+  cvtsd2ss(dst: number, src: number): this { return this.sse(0xf2, 0x5a, dst, src); }
+  cvtss2sd(dst: number, src: number): this { return this.sse(0xf3, 0x5a, dst, src); }
+  /** roundsd dst, src, modo (SSE4.1): 9 = floor, 10 = ceil, 11 = trunc (sem excecao de precisao) */
+  roundsd(dst: number, src: number, mode: number): this {
+    this.out.u8(0x66).u8(0x0f).u8(0x3a).u8(0x0b);
+    this.modrm(3, dst, src);
+    this.out.u8(mode);
+    return this;
+  }
   /** ucomisd a, b: flags como `cmp`, com PF=1 se algum for NaN */
   ucomisd(a: number, b: number): this { return this.sse(0x66, 0x2e, a, b); }
 

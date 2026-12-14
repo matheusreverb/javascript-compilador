@@ -266,6 +266,7 @@ function __rt_markdrain() {
 function __rt_gc() {
   if (__rt_gcing != 0) return 0;
   __rt_gcing = 1;
+  saveregs();
   // ---- marcacao
   let cur = __rt_cur;
   let top = ld64(__rt_mainctx + 64);
@@ -1105,16 +1106,13 @@ function __rt_newobj(kind, cap) {
   if (cap < 4) cap = 4;
   let slot = 8;
   let hs = 56;
-  if (kind == 2) {
-    slot = 16;
-    hs = 48;
-  }
+  if (kind == 2) slot = 16;
   // arrays tem uma palavra a mais (+48): objeto com as propriedades nomeadas (index, input, groups de um match de regex)
-  let p = __rt_alloc(hs);
+  // cabecalho e os primeiros cap elementos num bloco so (crescer aloca um bloco novo para os dados)
+  let p = __rt_alloc(hs + cap * slot);
   st64(p, kind);
-  st64(p + 8, 0);
   st64(p + 16, cap);
-  st64(p + 24, __rt_alloc(cap * slot));
+  st64(p + 24, p + hs);
   return p | 0xFFFD000000000000;
 }
 
@@ -1299,6 +1297,13 @@ function __rt_tacoerce(tt, v) {
     return i2f(cq);
   }
   let i = f2i(d);
+  let e2 = (d >>> 52) & 2047;
+  if (e2 >= 1086) {
+    // |d| >= 2^63: f2i satura; o resultado correto e o modulo 2^64 da parte inteira
+    i = 0;
+    if (e2 < 1139) i = ((d & 0xFFFFFFFFFFFFF) | 0x10000000000000) << (e2 - 1075);
+    if ((d >>> 63) == 1) i = 0 - i;
+  }
   if (tt == 1) return i2f((i << 56) >> 56);
   if (tt == 2) return i2f(i & 255);
   if (tt == 4) return i2f((i << 48) >> 48);
@@ -1331,8 +1336,76 @@ function __rt_tisty(v) {
   return i2f(ld64(p + 40));
 }
 
+// Objetos com muitas propriedades ganham um indice de hash (+48): [quantas entradas ja indexadas][tamanho, potencia de 2]
+// seguido de slots de 16 bytes [indice da entrada + 1 (0 = vazio)][hash]. Entradas acrescentadas no fim entram no indice
+// na proxima busca; quem desloca entradas (delete, chave inteira no meio) zera o ponteiro e o indice e refeito.
+function __rt_hash(s) {
+  let n = ld64(s);
+  let h = 2166136261;
+  let i = 0;
+  while (i < n) {
+    h = (h ^ ld16(s + 8 + i * 2)) * 16777619;
+    i++;
+  }
+  return h ^ (h >>> 29);
+}
+
+function __rt_hindex(p, n) {
+  let idx = ld64(p + 48);
+  let cnt = 0;
+  let size = 0;
+  if (idx != 0) {
+    cnt = ld64(idx);
+    size = ld64(idx + 8);
+  }
+  if (idx == 0 || n * 2 > size) {
+    let ns = 32;
+    while (ns < n * 4) ns = ns * 2;
+    idx = __rt_alloc(16 + ns * 16);
+    st64(idx + 8, ns);
+    st64(p + 48, idx);
+    cnt = 0;
+    size = ns;
+  }
+  if (cnt < n) {
+    let d = ld64(p + 24);
+    let mask = size - 1;
+    while (cnt < n) {
+      let h = __rt_hash(ld64(d + cnt * 16) & 0xFFFFFFFFFFFF);
+      let s = h & mask;
+      while (ld64(idx + 16 + s * 16) != 0) s = (s + 1) & mask;
+      st64(idx + 16 + s * 16, cnt + 1);
+      st64(idx + 24 + s * 16, h);
+      cnt++;
+    }
+    st64(idx, cnt);
+  }
+  return idx;
+}
+
+function __rt_hfind(p, key, n) {
+  let idx = __rt_hindex(p, n);
+  let mask = ld64(idx + 8) - 1;
+  let d = ld64(p + 24);
+  let h = __rt_hash(key);
+  let s = h & mask;
+  let r = -2;
+  while (r == -2) {
+    let e = ld64(idx + 16 + s * 16);
+    if (e == 0) r = -1;
+    else if (ld64(idx + 24 + s * 16) == h) {
+      let k = ld64(d + (e - 1) * 16) & 0xFFFFFFFFFFFF;
+      if (k == key) r = e - 1;
+      else if (__rt_streq(k, key)) r = e - 1;
+    }
+    s = (s + 1) & mask;
+  }
+  return r;
+}
+
 function __rt_ofind(p, key) {
   let n = ld64(p + 8);
+  if (n >= 16 && ld64(p) == 2) return __rt_hfind(p, key, n);
   let d = ld64(p + 24);
   let kl = ld64(key);
   let i = 0;
@@ -1379,6 +1452,7 @@ function __rt_oset(o, kv, v) {
       pos++;
     }
     let j = n;
+    if (pos < n) st64(p + 48, 0);
     while (j > pos) {
       st64(d + j * 16, ld64(d + (j - 1) * 16));
       st64(d + j * 16 + 8, ld64(d + (j - 1) * 16 + 8));
@@ -1600,6 +1674,116 @@ function __rt_set(o, k, v) {
     }
   }
   return __rt_oset(o, key, v);
+}
+
+// o.nome com cache inline (ver FnGen.icGet): ic e o endereco da celula do ponto de acesso; ao achar a propriedade propria
+// comum (nem getter nem undefined) guarda o indice nela para o caminho rapido inline
+function __rt_getic(o, k, ic) {
+  if ((o >>> 48) == 0xFFFD) {
+    let p = o & 0xFFFFFFFFFFFF;
+    if (ld64(p) == 2) {
+      let i = __rt_ofind(p, k & 0xFFFFFFFFFFFF);
+      if (i >= 0) {
+        let v = ld64(ld64(p + 24) + i * 16 + 8);
+        let t = v >>> 48;
+        if (t != 0xFFFF && t != 0xFFFA) {
+          st64(ic, i);
+          return v;
+        }
+      }
+    }
+  }
+  return __rt_get(o, k);
+}
+
+// acrescenta uma propriedade a um objeto de literal ({a: 1, b: 2}): chave nova, distinta e que nao e indice
+function __rt_oapp(o, kv, v) {
+  let p = o & 0xFFFFFFFFFFFF;
+  let n = ld64(p + 8);
+  if (n == ld64(p + 16)) __rt_grow(p, 16);
+  let d = ld64(p + 24) + n * 16;
+  st64(d, kv);
+  st64(d + 8, v);
+  st64(p + 8, n + 1);
+  return v;
+}
+
+// o.nome(...) com cache inline (ver FnGen.icMethod): propriedade propria (ica = indice) ou metodo do prototipo direto
+// (ica = valor enorme, icb = indice no prototipo)
+function __rt_getmic(o, k, ica, icb) {
+  if ((o >>> 48) == 0xFFFD) {
+    let p = o & 0xFFFFFFFFFFFF;
+    if (ld64(p) == 2) {
+      let key = k & 0xFFFFFFFFFFFF;
+      let i = __rt_ofind(p, key);
+      if (i >= 0) {
+        let v = ld64(ld64(p + 24) + i * 16 + 8);
+        let t = v >>> 48;
+        if (t != 0xFFFF && t != 0xFFFA) {
+          st64(ica, i);
+          return v;
+        }
+      } else {
+        let pr = ld64(p + 32) & 0xFFFFFFFFFFFF;
+        if (pr != 0) {
+          if (ld64(pr) == 2) {
+            let j = __rt_ofind(pr, key);
+            if (j >= 0) {
+              let v = ld64(ld64(pr + 24) + j * 16 + 8);
+              let t = v >>> 48;
+              if (t != 0xFFFF && t != 0xFFFA) {
+                st64(ica, 1099511627776);
+                st64(icb, j);
+                return v;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return __rt_get(o, k);
+}
+
+// o.nome = v com cache inline: atualiza uma propriedade propria que ja existe (e nao e setter)
+function __rt_setic(o, k, v, ic) {
+  if ((o >>> 48) == 0xFFFD) {
+    let p = o & 0xFFFFFFFFFFFF;
+    if (ld64(p) == 2) {
+      let i = __rt_ofind(p, k & 0xFFFFFFFFFFFF);
+      if (i >= 0) {
+        let a = ld64(p + 24) + i * 16 + 8;
+        if ((ld64(a) >>> 48) != 0xFFFF) {
+          st64(a, v);
+          st64(ic, i);
+          return v;
+        }
+      } else if (ld64(p + 32) != __rt_pxproto || __rt_pxproto == 0) {
+        // propriedade nova: vale se nenhum prototipo tem um setter com esse nome (o primeiro que tiver a chave decide)
+        let pr = ld64(p + 32) & 0xFFFFFFFFFFFF;
+        let ok = 1;
+        while (pr != 0) {
+          let j = __rt_ofind(pr, k & 0xFFFFFFFFFFFF);
+          if (j >= 0) {
+            if ((ld64(ld64(pr + 24) + j * 16 + 8) >>> 48) == 0xFFFF) ok = 0;
+            pr = 0;
+          } else {
+            pr = ld64(pr + 32) & 0xFFFFFFFFFFFF;
+          }
+        }
+        if (ok != 0) {
+          let n = ld64(p + 8);
+          if (n == ld64(p + 16)) __rt_grow(p, 16);
+          let d = ld64(p + 24);
+          st64(d + n * 16, k);
+          st64(d + n * 16 + 8, v);
+          st64(p + 8, n + 1);
+          return v;
+        }
+      }
+    }
+  }
+  return __rt_set(o, k, v);
 }
 
 // getters/setters: valor 0xFFFF000000000000 | ptr de [getter][setter] (0 = ausente)
@@ -1853,6 +2037,7 @@ function __rt_delete(o, k) {
     st64(d + i * 16 + 8, ld64(d + (i + 1) * 16 + 8));
     i++;
   }
+  st64(p + 48, 0);
   st64(p + 8, n - 1);
   return 0xFFF9000000000001;
 }
