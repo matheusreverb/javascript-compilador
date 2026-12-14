@@ -66,6 +66,7 @@ export const KNOWN_IMPORTS: Record<string, string> = {
   RestoreDC: "gdi32.dll",
   IntersectClipRect: "gdi32.dll",
   CreateDIBSection: "gdi32.dll",
+  GetTextExtentPoint32W: "gdi32.dll",
   ChoosePixelFormat: "gdi32.dll",
   SetPixelFormat: "gdi32.dll",
   GetDC: "user32.dll",

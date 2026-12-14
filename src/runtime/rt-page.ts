@@ -361,7 +361,8 @@ function __rt_pgproc(hw, msg, wp, lp) {
     if (__rt_pgevfn != 0) callt(__rt_fnptr(__rt_pgevfn), 0xFFFA000000000000, i2f(msg), i2f(wp), i2f(lp));
     return 0;
   }
-  if (msg == 256 || msg == 257 || msg == 7 || msg == 8) {
+  if (msg == 256 || msg == 257 || msg == 258 || msg == 7 || msg == 8) {
+    // 258 = WM_CHAR: o caractere digitado (TranslateMessage ja resolveu teclas mortas e acentos)
     if (__rt_pgevfn != 0) callt(__rt_fnptr(__rt_pgevfn), 0xFFFA000000000000, i2f(msg), i2f(wp), i2f(lp));
     return 0;
   }
@@ -437,6 +438,21 @@ function __rt_pgkey(vk, lp) {
   if ((imp("GetKeyState", 18) & 65535) >= 32768) mods = mods | 4;
   if ((imp("GetKeyState", 20) & 1) != 0) mods = mods | 8;
   return i2f(ch | (mods << 16));
+}
+
+// largura em pixels que o GDI da ao texto na fonte dada (a mesma que o desenho usa): posiciona cursor e selecao dos campos
+// DC de medida proprio; SIZE (8 bytes) em pgbase()+1600
+let __rt_pgmdc = 0;
+function __rt_pgmeasure(font, text) {
+  if (__rt_pgmdc == 0) __rt_pgmdc = imp("CreateCompatibleDC", 0);
+  imp("SelectObject", __rt_pgmdc, f2i(font));
+  let s = __rt_tostr(text) & 0xFFFFFFFFFFFF;
+  let n = ld64(s);
+  if (n == 0) return i2f(0);
+  let sz = pgbase() + 1600;
+  st64(sz, 0);
+  imp("GetTextExtentPoint32W", __rt_pgmdc, s + 8, n, sz);
+  return i2f(ld32(sz));
 }
 
 function __rt_pgfont(size, bold) {

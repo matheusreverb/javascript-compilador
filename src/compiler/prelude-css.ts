@@ -434,7 +434,7 @@ function __baseStyle() {
     display: "inline", color: 0x000000, background: null, fontSize: 16, bold: false, textAlign: "left", lineHeight: null,
     width: null, height: null, margin: [0, 0, 0, 0], marginAuto: [false, false], padding: [0, 0, 0, 0],
     borderWidth: 0, borderColor: 0x000000, borderBox: false, listItem: false,
-    clipX: false, clipY: false,
+    clipX: false, clipY: false, noOutline: false,
     // border-radius: [[rx, ry] x 4] na ordem TL, TR, BR, BL; cada medida e { px } ou { pct }; null = cantos retos
     radius: null,
   };
@@ -473,6 +473,8 @@ const __UA = {
   li: "display:block",
   b: "font-weight:bold", strong: "font-weight:bold", a: "color:#0000ee",
   button: "display:inline-block; padding:1px 6px; border:2px solid #767676; background-color:#efefef; font-size:13px; text-align:center; color:#000000",
+  input: "display:inline-block; padding:2px 4px; border:1px solid #767676; background-color:#ffffff; font-size:13px; color:#000000",
+  hiddeninput: "display:none",
   head: "display:none", script: "display:none", style: "display:none", title: "display:none",
   meta: "display:none", link: "display:none", template: "display:none",
 };
@@ -554,6 +556,12 @@ function __applyDecl(style, parent, d) {
     return;
   }
   if (prop === "box-sizing") { style.borderBox = lower === "border-box"; return; }
+  if (prop === "outline" || prop === "outline-style") {
+    // so interessa o contorno de foco dos campos: "none"/"0" o desliga
+    const first = __tokenize(lower)[0];
+    if (first !== undefined) style.noOutline = first === "none" || first === "0" || first === "0px";
+    return;
+  }
   if (prop === "border-radius") {
     // "a b c d / e f g h": horizontais antes da barra, verticais depois (sem barra, os dois sao iguais)
     const parts = lower.split("/");
@@ -662,7 +670,7 @@ let __styleIds = 0;
 function __computeStyle(el, parent, rules) {
   if (!__rulesSimple) return __computeStyleNow(el, parent, rules);
   const a = el.attrs;
-  const key = (parent === null ? 0 : parent._id) + "|" + el.tag + "|" + a.id + "|" + a["class"] + "|" + a.style + "|" + (a.hidden !== undefined);
+  const key = (parent === null ? 0 : parent._id) + "|" + el.tag + "|" + a.id + "|" + a["class"] + "|" + a.style + "|" + (a.hidden !== undefined) + "|" + a.type;
   const hit = __styleMemo.get(key);
   if (hit !== undefined) return hit;
   const st = __computeStyleNow(el, parent, rules);
@@ -681,7 +689,12 @@ function __computeStyleNow(el, parent, rules) {
     style.textAlign = parent.textAlign;
     style.lineHeight = parent.lineHeight;
   }
-  const ua = __UA[el.tag];
+  let uaKey = el.tag;
+  if (uaKey === "input") {
+    const it = __inType(el);
+    uaKey = it === "button" || it === "submit" || it === "reset" ? "button" : it === "hidden" ? "hiddeninput" : "input";
+  }
+  const ua = __UA[uaKey];
   if (typeof ua === "string") {
     const d = __parseDecls(ua);
     __applyAll(style, parent, d, false);

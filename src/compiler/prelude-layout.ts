@@ -90,7 +90,7 @@ class __Layouter {
     const extraW = pl + pr + 2 * bw;
     let specifiedW = this.resolve(s.width, availW);
     // <img> como bloco: o tamanho do conteudo vem da imagem
-    const im = el.tag === "img" || el.tag === "canvas" ? this.imgBox(el, s, availW) : null;
+    const im = el.tag === "img" || el.tag === "canvas" ? this.imgBox(el, s, availW) : el.tag === "input" ? this.inputBox(el, s, availW) : null;
     if (im !== null) specifiedW = s.borderBox ? im.w + extraW : im.w;
     let contentW;
     if (specifiedW !== null) contentW = s.borderBox ? specifiedW - extraW : specifiedW;
@@ -143,6 +143,7 @@ class __Layouter {
     if (im !== null) {
       contentH = im.h;
       if (im.img !== null && im.w > 0 && im.h > 0) this.items.push({ kind: "img", x: contentX, y: contentY, w: contentW, h: im.h, img: im.img });
+      if (el.tag === "input") __inputItems(this.items, this.clip, el, contentX, contentY, contentW, im.h, s);
     }
     contentH = Math.max(0, Math.round(contentH));
     const boxH = contentH + pt + pb + 2 * bw;
@@ -248,7 +249,7 @@ class __Layouter {
         out.push({ kind: "br", style: s });
         continue;
       }
-      if (s.display === "inline-block" || node.tag === "img" || node.tag === "canvas") {
+      if (s.display === "inline-block" || node.tag === "img" || node.tag === "canvas" || node.tag === "input") {
         out.push(this.boxAtom(node, s));
         continue;
       }
@@ -283,6 +284,11 @@ class __Layouter {
     return { w: Math.max(0, Math.round(w)), h: Math.max(0, Math.round(h)), img: info };
   }
 
+  // tamanho do conteudo de um <input> (sem padding/borda): CSS width/height; senao size="n" (20) caracteres de largura e uma linha de altura
+  inputBox(el, s, availW) {
+    return __inputBoxSize(el, s, availW, (len, base) => this.resolve(len, base));
+  }
+
   boxAtom(el, s) {
     const text = __textOf(el).replace(/\s+/g, " ").trim();
     const bw = s.borderWidth;
@@ -290,6 +296,11 @@ class __Layouter {
     const pr = s.padding[1];
     const pb = s.padding[2];
     const pl = s.padding[3];
+    if (el.tag === "input") {
+      const im = this.inputBox(el, s, 0);
+      const iw = im.w + pl + pr + 2 * bw;
+      return { kind: "box", el: el, style: s, width: iw + s.margin[1] + s.margin[3], innerW: iw, height: im.h + pt + pb + 2 * bw, text: "", img: null, imgW: im.w, imgH: im.h };
+    }
     if (el.tag === "img" || el.tag === "canvas") {
       const im = this.imgBox(el, s, 0);
       const iw = im.w + pl + pr + 2 * bw;
@@ -420,6 +431,7 @@ class __Layouter {
     if (a.img !== null && a.imgW > 0 && a.imgH > 0) {
       this.items.push({ kind: "img", x: x + bw + s.padding[3], y: y + bw + s.padding[0], w: a.imgW, h: a.imgH, img: a.img });
     }
+    if (a.el.tag === "input") __inputItems(this.items, this.clip, a.el, x + bw + s.padding[3], y + bw + s.padding[0], a.imgW, a.imgH, s);
     if (a.text !== "") {
       const tw = __textW(a.text, s.fontSize, s.bold);
       const cell = Math.round(s.fontSize * 1.117);
@@ -435,6 +447,12 @@ class __Layouter {
 
 // layout do documento inteiro: itens de desenho, hits, tamanho da janela e fundo
 function __buildModel() {
+  // o elemento com foco saiu do documento (removido, innerHTML...): o foco volta para o corpo
+  if (__focusEl !== null && !__focusEl.isConnected) {
+    __focusEl = null;
+    __dragIn = null;
+    __caretReset();
+  }
   const rules = __collectRules();
   const html = document.documentElement;
   const body = document.body;
@@ -594,12 +612,21 @@ function __keyEvent(type, vk, l) {
     key: key, code: code, keyCode: vk, which: vk, charCode: 0, repeat: type === "keydown" && ((l >> 30) & 1) === 1,
     shiftKey: (__mods & 1) !== 0, ctrlKey: (__mods & 2) !== 0, altKey: (__mods & 4) !== 0, metaKey: false, location: 0,
   });
-  __dispatch(__focusEl !== null ? __focusEl : document.body, evt);
+  const target = __focusEl !== null ? __focusEl : document.body;
+  const ok = __dispatch(target, evt);
+  // acao padrao (campos de texto, Tab, Enter em botoes) so se nenhum ouvinte chamou preventDefault
+  if (type === "keydown") {
+    __suppressChar = !ok;
+    if (ok) __keyDefault(target, evt);
+  } else if (ok) {
+    __keyUpDefault(target, evt);
+  }
 }
 
 function __pgevent(msg, w, l) {
   if (msg === 256 || msg === 260) { __keyEvent("keydown", w, l); return true; }
   if (msg === 257 || msg === 261) { __keyEvent("keyup", w, l); return true; }
+  if (msg === 258) { __charEvent(w); return true; }
   if (msg === 8) {
     __buttons = 0;
     __dispatch(window, new __Event("blur"));
@@ -632,7 +659,8 @@ function __pgevent(msg, w, l) {
       __downEl = el;
       if (__hasHover) __mark();
     }
-    __dispatch(el, __mouseEvent("mousedown", el, x, y, button));
+    const down = __dispatch(el, __mouseEvent("mousedown", el, x, y, button));
+    if (down && button === 0) __mouseFocus(el, x, (__mods & 1) !== 0);
     return true;
   }
   if (msg === 514 || msg === 517 || msg === 520) {
@@ -643,6 +671,7 @@ function __pgevent(msg, w, l) {
     const el = __hitTest(x, y);
     if (button === 0) {
       __activeEl = null;
+      __dragIn = null;
       if (__hasHover) __mark();
     }
     __dispatch(el, __mouseEvent("mouseup", el, x, y, button));
@@ -663,6 +692,7 @@ function __pgevent(msg, w, l) {
       if (__hasHover) __mark();
     }
     __dispatch(el, __mouseEvent("mousemove", el, x, y, 0));
+    if ((__buttons & 1) !== 0) __mouseDrag(x);
     return true;
   }
   return false;
@@ -677,6 +707,8 @@ function __domStart() {
   __pgtitle(t0 === "" ? "Aplicativo" : t0);
   __dispatch(document, new __Event("DOMContentLoaded"));
   __dispatch(window, new __Event("load"));
+  const auto = document.querySelector("[autofocus]");
+  if (auto !== null) __setFocus(auto);
   __relayout();
 }
 

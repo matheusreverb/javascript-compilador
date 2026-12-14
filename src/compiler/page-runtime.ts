@@ -88,7 +88,7 @@ export interface DynamicHooks {
 
 /** Área de memória do runtime dinâmico (mesmos deslocamentos da estática para MSG, RECT, PAINTSTRUCT e título). */
 export function dynamicBss(): PageBss {
-  return { wc: 0, msg: 80, hMain: 128, hInst: 136, tflag: 144, rect: 152, ps: 168, tbuf: 248, fonts: 760, handlers: 760, texts: 760, bufs: 760, size: 1600 }; // 1280..1536: formatos das caixas arredondadas; 1536..1600: criacao de imagens (rt-page.ts)
+  return { wc: 0, msg: 80, hMain: 128, hInst: 136, tflag: 144, rect: 152, ps: 168, tbuf: 248, fonts: 760, handlers: 760, texts: 760, bufs: 760, size: 1664 }; // 1280..1536: formatos das caixas arredondadas; 1536..1600: criacao de imagens; 1600..1664: medida de texto (rt-page.ts)
 }
 
 export function emitPageRuntime(a: X64Assembler, sym: Symbols, L: PageLabels, page: PageModel, bssBase: number, dyn?: DynamicHooks): void {

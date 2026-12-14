@@ -155,6 +155,7 @@ const GLOBAL_FUNCTIONS = new Map<string, [string, number]>([
   ["__pgtitle", ["pgtitle", 1]],
   ["__pgfont", ["pgfont", 2]],
   ["__pgimg", ["pgimg", 3]],
+  ["__pgmeasure", ["pgmeasure", 2]],
   // WebGL sobre o OpenGL do Windows (ver rt-gl.ts e prelude-gl.ts)
   ["__glopen", ["glopen", 0]],
   ["__glfn", ["glfn", 1]],

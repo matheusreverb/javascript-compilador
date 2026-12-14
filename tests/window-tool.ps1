@@ -5,7 +5,9 @@
 #   -Keys "65;37"      teclas virtuais (keydown + keyup), na ordem; antes dos cliques
 #   -Moves "x,y;x,y"   movimentos do mouse (WM_MOUSEMOVE) na area cliente, antes dos cliques
 #   -Pixels "x,y;x,y"  imprime a cor (RRGGBB) de pontos da área cliente, uma por linha, após o título
-param([string]$Clicks = "", [string]$Png = "", [string]$Pixels = "", [int]$SettleMs = 400, [string]$Keys = "", [string]$Moves = "")
+#   -Script "click:x,y;text:abc;key:8;wait:200"  ações em ordem (depois de -Keys e -Clicks): clique, texto (WM_CHAR por caractere),
+#                      tecla virtual (keydown + keyup) e espera em ms
+param([string]$Clicks = "", [string]$Png = "", [string]$Pixels = "", [int]$SettleMs = 400, [string]$Keys = "", [string]$Moves = "", [string]$Script = "")
 
 Add-Type -AssemblyName System.Drawing
 Add-Type -TypeDefinition @"
@@ -48,6 +50,22 @@ foreach ($c in ($Clicks -split ";" | Where-Object { $_ })) {
   $lp = [IntPtr](([int]$xy[1] -shl 16) -bor [int]$xy[0])
   [void][W]::SendMessageW($win, 0x0201, [IntPtr]1, $lp)        # WM_LBUTTONDOWN
   [void][W]::SendMessageW($win, 0x0202, [IntPtr]::Zero, $lp)   # WM_LBUTTONUP
+}
+foreach ($a in ($Script -split ";" | Where-Object { $_ })) {
+  $kind, $arg = $a -split ":", 2
+  if ($kind -eq "click") {
+    $xy = $arg -split ","
+    $lp = [IntPtr](([int]$xy[1] -shl 16) -bor [int]$xy[0])
+    [void][W]::SendMessageW($win, 0x0201, [IntPtr]1, $lp)
+    [void][W]::SendMessageW($win, 0x0202, [IntPtr]::Zero, $lp)
+  } elseif ($kind -eq "text") {
+    foreach ($ch in $arg.ToCharArray()) { [void][W]::SendMessageW($win, 0x0102, [IntPtr][int]$ch, [IntPtr]1) }   # WM_CHAR
+  } elseif ($kind -eq "key") {
+    [void][W]::SendMessageW($win, 0x0100, [IntPtr][int]$arg, [IntPtr]1)
+    [void][W]::SendMessageW($win, 0x0101, [IntPtr][int]$arg, [IntPtr]0xC0000001)
+  } elseif ($kind -eq "wait") {
+    Start-Sleep -Milliseconds ([int]$arg)
+  }
 }
 Start-Sleep -Milliseconds $SettleMs
 

@@ -279,6 +279,7 @@ class __Element extends __Node {
     this._box = null;
     this._sty = null;
     this._gl = null;
+    this._in = null;
   }
   get tagName() { return this.tag.toUpperCase(); }
   get nodeName() { return this.tag.toUpperCase(); }
@@ -317,6 +318,33 @@ class __Element extends __Node {
     const i = __imgInfo(this);
     return i === null ? 0 : k === 0 ? i.w : i.h;
   }
+  // <input>: o estado (texto, cursor, selecao) fica em prelude-input.ts
+  get value() { return this.tag === "input" ? __inValue(this) : this.attrs.value === undefined ? "" : this.attrs.value; }
+  set value(v) {
+    const s = v === null || v === undefined ? "" : String(v);
+    if (this.tag === "input") __inSetValue(this, s);
+    else this.setAttribute("value", s);
+  }
+  get defaultValue() { return this.attrs.value === undefined ? "" : this.attrs.value; }
+  set defaultValue(v) { this.setAttribute("value", v); }
+  get placeholder() { return this.attrs.placeholder === undefined ? "" : this.attrs.placeholder; }
+  set placeholder(v) { this.setAttribute("placeholder", v); }
+  get type() { return this.tag === "input" ? __inType(this) : this.attrs.type === undefined ? "" : this.attrs.type; }
+  set type(v) { this.setAttribute("type", v); }
+  get name() { return this.attrs.name === undefined ? "" : this.attrs.name; }
+  set name(v) { this.setAttribute("name", v); }
+  get disabled() { return this.attrs.disabled !== undefined; }
+  set disabled(v) { this.toggleAttribute("disabled", !!v); }
+  get readOnly() { return this.attrs.readonly !== undefined; }
+  set readOnly(v) { this.toggleAttribute("readonly", !!v); }
+  get maxLength() { const n = parseInt(this.attrs.maxlength, 10); return n >= 0 ? n : -1; }
+  set maxLength(v) { this.setAttribute("maxlength", v); }
+  get selectionStart() { return __inIsText(this) ? Math.min(__inCaret(this), __inAnchor(this)) : 0; }
+  set selectionStart(v) { if (__inIsText(this)) __inSelect(this, v, Math.max(v, this.selectionEnd)); }
+  get selectionEnd() { return __inIsText(this) ? Math.max(__inCaret(this), __inAnchor(this)) : 0; }
+  set selectionEnd(v) { if (__inIsText(this)) __inSelect(this, Math.min(this.selectionStart, v), v); }
+  setSelectionRange(a, b) { if (__inIsText(this)) __inSelect(this, a, b); }
+  select() { if (__inIsText(this)) __inSelect(this, 0, __inValue(this).length); }
   getAttribute(name) { const v = this.attrs[String(name).toLowerCase()]; return v === undefined ? null : v; }
   setAttribute(name, value) { this.attrs[String(name).toLowerCase()] = String(value); __mark(); }
   removeAttribute(name) { delete this.attrs[String(name).toLowerCase()]; __mark(); }
@@ -363,7 +391,7 @@ class __Element extends __Node {
     return s;
   }
   set textContent(v) {
-    this.childNodes = [];
+    this._dropKids();
     const s = v === null || v === undefined ? "" : String(v);
     if (s !== "") {
       const t = new __Text(s);
@@ -372,11 +400,17 @@ class __Element extends __Node {
     }
     __mark();
   }
+  // descarta os filhos (textContent/innerHTML): eles deixam de pertencer a esta arvore
+  _dropKids() {
+    const old = this.childNodes;
+    for (let i = 0; i < old.length; i++) old[i].parentNode = null;
+    this.childNodes = [];
+  }
   get innerText() { return this.textContent; }
   set innerText(v) { this.textContent = v; }
   get innerHTML() { return __serializeKids(this); }
   set innerHTML(html) {
-    this.childNodes = [];
+    this._dropKids();
     const frag = new __Element("#frag");
     __parseHtmlInto(frag, String(html));
     const kids = frag.childNodes;
@@ -423,8 +457,8 @@ class __Element extends __Node {
     return c;
   }
   click() { __dispatch(this, new __Event("click")); }
-  focus() { __focusEl = this; __mark(); }
-  blur() { if (__focusEl === this) { __focusEl = null; __mark(); } }
+  focus() { __setFocus(this); }
+  blur() { if (__focusEl === this) __setFocus(null); }
   getBoundingClientRect() {
     __relayoutNow();
     const b = this._box === null ? { x: 0, y: 0, w: 0, h: 0 } : this._box;

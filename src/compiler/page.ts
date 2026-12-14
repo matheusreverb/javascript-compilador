@@ -15,6 +15,7 @@ import { CSS_SOURCE } from "./prelude-css";
 import { AUDIO_SOURCE } from "./prelude-audio";
 import { DOM_SOURCE } from "./prelude-dom";
 import { GL_SOURCE } from "./prelude-gl";
+import { INPUT_SOURCE } from "./prelude-input";
 import { LAYOUT_SOURCE } from "./prelude-layout";
 
 export interface LoadedPage {
@@ -139,7 +140,7 @@ export function buildPage(
   };
   let hasImg = false;
   walk(doc, (el) => {
-    if (el.tag === "canvas") hasImg = true;
+    if (el.tag === "canvas" || el.tag === "input") hasImg = true; // canvas e campos de texto so existem no modo dinamico
     if (el.tag !== "img") return;
     hasImg = true;
     const src = el.attrs["src"];
@@ -194,6 +195,7 @@ export function buildPage(
       DOM_SOURCE,
       CSS_SOURCE,
       LAYOUT_SOURCE,
+      INPUT_SOURCE,
       // WebGL so entra quando o JS pede um contexto (o prelude e grande e o OpenGL so e carregado sob demanda)
       ...(/\bgetContext\b/.test(jsText) ? [GL_SOURCE] : []),
       `__domBoot(${JSON.stringify(html)}, ${JSON.stringify(links)}, ${imagesJs});`,

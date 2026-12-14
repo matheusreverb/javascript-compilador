@@ -1,5 +1,6 @@
 import { DOM_SOURCE } from "../src/compiler/prelude-dom";
 import { CSS_SOURCE } from "../src/compiler/prelude-css";
+import { INPUT_SOURCE } from "../src/compiler/prelude-input";
 import { LAYOUT_SOURCE } from "../src/compiler/prelude-layout";
 
 /** Carrega o mini navegador (JS que roda dentro do .exe) no Node, com a janela nativa simulada. */
@@ -14,6 +15,8 @@ export function loadEngine(html: string, links: Record<string, string> = {}, scr
     __pgtitle: (t: string) => calls.titles.push(t),
     __pgfont: (size: number, bold: number) => size * 10 + bold,
     __pginval: () => {},
+    // largura de cada caractere no GDI: 7 px (so interessa a proporcao entre prefixos)
+    __pgmeasure: (_font: number, text: string) => text.length * 7,
     __pgkey: (vk: number) => {
       const ch = vk >= 65 && vk <= 90 ? vk + 32 : vk >= 48 && vk <= 57 ? vk : vk === 32 ? 32 : 0;
       return ch | (keyMods << 16);
@@ -23,7 +26,7 @@ export function loadEngine(html: string, links: Record<string, string> = {}, scr
       onEvent = e;
     },
   };
-  const src = DOM_SOURCE + CSS_SOURCE + LAYOUT_SOURCE;
+  const src = DOM_SOURCE + CSS_SOURCE + LAYOUT_SOURCE + INPUT_SOURCE;
   const fn = new Function(
     ...Object.keys(stubs),
     "__H",
