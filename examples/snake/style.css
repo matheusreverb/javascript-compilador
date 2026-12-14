@@ -1,0 +1,9 @@
+body { width: 530px; margin: 12px; background-color: #1b1f2a; color: #e6e6e6; font-size: 14px; }
+h1 { font-size: 22px; margin-bottom: 4px; }
+#tabuleiro { background-color: #11141c; width: 528px; height: 352px; }
+.linha { height: 22px; }
+.c { display: inline-block; width: 22px; height: 22px; background-color: #11141c; }
+.corpo { background-color: #3ecf6b; }
+.cabeca { background-color: #b6ff7a; }
+.comida { background-color: #ff5a5f; }
+#stats { color: #9aa4b8; }

@@ -1,0 +1,33 @@
+const re = /a(b+)c/;
+console.log(re.test("xxabbbcxx"), re.test("ac"));
+const m = re.exec("xxabbbcxx");
+console.log(m);
+console.log(m[0], m[1], m.index, m.input);
+console.log(re);
+console.log(String(/a\/b/gi), /[/]/.source, new RegExp("").source);
+console.log("a1b22c333".replace(/\d+/g, "#"));
+console.log("2020-05-17".replace(/(\d+)-(\d+)-(\d+)/, "$3/$2/$1"));
+console.log("hello world".replace(/o/g, (x, i) => x.toUpperCase() + i));
+console.log("a, b;c  d".split(/[,;\s]+/));
+console.log("abc".split(/(b)/));
+console.log("one two  three".match(/\w+/g));
+console.log("none".match(/\d/));
+console.log("price: 42 EUR".match(/(\d+) (\w+)/));
+console.log("foo bar".search(/bar/));
+const d = /(?<y>\d{4})-(?<m>\d{2})/.exec("on 2024-06-09");
+console.log(d.groups.y, d.groups.m, d.index);
+console.log([..."a1b2".matchAll(/[a-z](\d)/g)].map((x) => x[1]));
+console.log(/^abc$/i.test("ABC"), /^b/m.test("a\nb"), /a.c/s.test("a\nc"), /a.c/.test("a\nc"));
+console.log(/(a)\1/.test("aa"), /(?:ab)+/.exec("ababab")[0], /a{2,3}/.exec("aaaa")[0], /a+?/.exec("aaa")[0]);
+console.log(/\bfoo\b/.test("a foo b"), /\Bfoo/.test("afoo"));
+console.log(/x(?=y)/.exec("xyxz").index, /x(?!y)/.exec("xyxz").index, /(?<=\$)\d+/.exec("cost $45")[0], /(?<!\$)\b\d+/.exec("cost $45 or 30")[0]);
+const g = /o/g;
+console.log(g.exec("foo").index, g.lastIndex, g.exec("foo").index, g.lastIndex, g.exec("foo"), g.lastIndex);
+console.log("aaa".replace(/a*?/g, "-"), "abc".replace(/(?:)/g, "-"));
+console.log("A-B_c".replaceAll(/[-_]/g, " "), "x".padStart(3, "ab"));
+console.log(/[\w.]+@[\w.]+\.\w+/.exec("mail me: john.doe@example.com now")[0]);
+console.log(/\u0041\x42\n/.test("AB\n"), /[^abc]/.exec("abcd")[0], /[a-c-]+/.exec("a-b-c")[0]);
+console.log("Ünïcode".replace(/ï/i, "i"), /é/i.test("É"));
+console.log(/(\d+)(?:px|em)/.exec("12em"));
+try { new RegExp("("); } catch (e) { console.log(e.name, e.message); }
+try { new RegExp("a", "gg"); } catch (e) { console.log(e.name, e.message); }

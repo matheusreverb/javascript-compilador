@@ -1,0 +1,9 @@
+body { background: #f4f4f8; margin: 0; padding: 24px; width: 380px; }
+h1 { font-size: 24px; margin: 0 0 8px 0; }
+#resumo { margin: 0 0 12px 0; color: #555; }
+ul { margin: 0 0 16px 0; padding-left: 0; }
+li { background: white; border: 1px solid #d0d0d8; padding: 8px 12px; margin-bottom: 6px; }
+li.feita { background: #e3f3e6; color: #6a6a6a; }
+li:hover { background: #fff6d6; }
+button { padding: 8px 14px; margin-right: 8px; border: 1px solid #888; background: #efefef; }
+button.primario { background: #2d6cdf; color: white; border: 1px solid #2d6cdf; }

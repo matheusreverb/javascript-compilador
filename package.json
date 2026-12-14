@@ -1,0 +1,21 @@
+{
+  "name": "javascript-compilador",
+  "version": "0.1.0",
+  "description": "Compilador em TypeScript: HTML + CSS + JS -> app nativo",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "demo:hello": "tsx src/native/demo.ts",
+    "jsc": "tsx src/cli.ts",
+    "layout": "tsx src/dump-layout.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.23.16",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
+  }
+}

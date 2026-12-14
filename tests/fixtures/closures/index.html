@@ -1,0 +1,22 @@
+<html>
+<head><title>Fixture</title></head>
+<body style="margin:10px; background-color:#102030">
+  <button id="b" style="background-color:#ff0000; border:1px solid #ff0000">Mais</button>
+  <button id="c" style="background-color:#00ff00; border:1px solid #00ff00">Dobro</button>
+  <script>
+    let totalB = 0;
+    const mostrar = () => { document.title = "b=" + totalB + ",c=" + dobrar.v; };
+    function contador(passo) {
+      let total = 0;
+      return () => {
+        total += passo;
+        totalB = total;
+        mostrar();
+      };
+    }
+    const dobrar = { v: 1, ir() { this.v *= 2; mostrar(); } };
+    document.getElementById("b").addEventListener("click", contador(3));
+    document.getElementById("c").onclick = () => dobrar.ir();
+  </script>
+</body>
+</html>

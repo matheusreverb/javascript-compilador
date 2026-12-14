@@ -1,0 +1,14 @@
+<html>
+<head><title>Inicio</title></head>
+<body style="margin:10px; background-color:#102030">
+  <button id="b" style="background-color:#ff0000; border:1px solid #ff0000">Async</button>
+  <script>
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    let log = "";
+    const mostrar = () => { document.title = log; };
+    (async () => { await sleep(50); log += "a"; mostrar(); await sleep(50); log += "b"; mostrar(); })();
+    setTimeout(() => { log += "t"; mostrar(); }, 220);
+    document.getElementById("b").onclick = async () => { log += "["; mostrar(); await sleep(100); log += "]"; mostrar(); };
+  </script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+let text = "";
+for (let i = 0; i < 3000; i++) text += "palavra" + i + (i % 7 === 0 ? "\n" : "  ");
+console.log(text.length);
+console.log(text.replace(/\s+/g, " ").length);
+console.log(text.match(/\d+/g).length, text.split(/\s+/).length, text.match(/^palavra\d+$/gm).length);
+console.log(/(?:a|b)*c/.test("ab".repeat(3000) + "c"));
+console.log(/^(?:\w+\s?)+$/.test("palavra ".repeat(300)));
+console.log(/(a|b)*$/.exec("ab".repeat(2000))[1]);
+console.log("x".repeat(20000).match(/x*/)[0].length, /.*y/.test("x".repeat(20000)));
+let c = 0;
+for (let i = 0; i < 2000; i++) if (/^(\d+)-(\w+)$/.test(i + "-abc")) c++;
+console.log(c);

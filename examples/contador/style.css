@@ -1,0 +1,50 @@
+/* Estilo do contador */
+body {
+  background-color: #eef2f7;
+  margin: 0;
+  padding: 24px;
+  width: 372px;
+}
+
+.card {
+  background-color: #ffffff;
+  border: 1px solid #d5dbe3;
+  padding: 20px 24px 24px 24px;
+  text-align: center;
+}
+
+h1 {
+  color: #1f2d3d;
+  font-size: 28px;
+  margin: 0 0 8px 0;
+}
+
+.hint {
+  color: #6b7a90;
+  font-size: 14px;
+  margin: 0 0 16px 0;
+}
+
+.valor {
+  color: #1f2d3d;
+  font-size: 22px;
+  font-weight: bold;
+  margin: 0 0 20px 0;
+}
+
+button {
+  font-size: 15px;
+  padding: 8px 18px;
+  margin: 0 6px;
+  border: 1px solid #2f6fe4;
+}
+
+.primario {
+  background-color: #2f6fe4;
+  color: #ffffff;
+}
+
+.secundario {
+  background-color: #ffffff;
+  color: #2f6fe4;
+}

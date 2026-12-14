@@ -1,0 +1,21 @@
+<html>
+<head><title>Fixture</title></head>
+<body style="margin:10px; background-color:#102030">
+  <p id="t" style="color:#ffffff">inicial</p>
+  <button id="b" style="background-color:#ff0000; border:1px solid #ff0000">Mais</button>
+  <button id="c" onclick="menos()" style="background-color:#00ff00; border:1px solid #00ff00">Menos</button>
+  <script>
+    let n = 0;
+    function mais() {
+      n += 2;
+      document.title = "n=" + n;
+      document.getElementById("t").textContent = "valor " + n;
+    }
+    function menos() {
+      n--;
+      document.title = "n=" + n;
+    }
+    document.getElementById("b").onclick = mais;
+  </script>
+</body>
+</html>
